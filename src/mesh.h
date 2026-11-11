@@ -1,0 +1,77 @@
+#pragma once
+// The Bluetooth session with the Casambi network, in its own FreeRTOS task: scanning, connecting,
+// the handshake and every packet after it. Connecting and the handshake block for seconds at a
+// time; on the main loop that would stall OTA, the web page and the MQTT keepalive.
+//
+// The model (the Network passed to begin) is shared with the main loop. The task writes unit
+// states into it; anything else reading it holds a ModelLock.
+
+#include <cstdint>
+
+#include "casambi_model.h"
+#include "command_queue.h"
+
+namespace casambi::mesh {
+
+enum class Phase : uint8_t { Idle, Scanning, Connecting, Handshake, Ready, Backoff, Paused };
+
+const char *phase_name(Phase p);
+
+struct Stats {
+  Phase phase;
+  uint32_t attempts;        // connection attempts
+  uint32_t sessions;        // handshakes completed
+  uint32_t drops;           // ready sessions that ended without being asked to
+  uint32_t failures;        // attempts that never reached ready
+  int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
+  int32_t link_rssi;        // the live connection, 0 while down
+  int32_t gateway_unit;     // the unit serving the session, from the handshake; -1 unknown
+  uint32_t session_ms;      // how long the current session has been ready, 0 while down
+  uint32_t longest_session_ms;
+  uint32_t last_reconnect_ms;  // from the last drop to ready again
+  uint32_t interval_us;        // connection interval and supervision timeout in force
+  uint32_t supervision_ms;
+  uint16_t mtu;
+  uint32_t packets_in, packets_out, bad_packets;
+  uint32_t refused_param_requests;
+  uint8_t pending;
+  uint32_t pending_dropped;
+  char last_failure[72];
+  char last_disconnect[72];
+};
+
+struct Advertiser {
+  char address[18];
+  int8_t rssi;
+  int16_t unit;  // -1 for the network's own advertiser
+  bool network;
+  uint32_t age_ms;
+};
+
+constexpr uint8_t kMaxAdvertisers = 12;
+
+// address: the network's Bluetooth address. The network must be loaded and must outlive the task.
+void begin(Network *network, const uint8_t address[6]);
+bool started();
+
+void submit(const Command &c);  // from any task; held while the link is down
+void reconnect();               // drop the session and start over
+void pause();                   // stop using the radio for good: OTA is about to reboot
+
+Stats stats();
+uint8_t advertisers(Advertiser *out, uint8_t cap);
+bool ready();
+uint32_t heartbeat_age_ms();  // since the task last went round its loop
+
+// Bit i set: units[i] has a state not yet taken. Clears what it returns.
+uint64_t take_changed();
+
+class ModelLock {
+ public:
+  ModelLock();
+  ~ModelLock();
+  ModelLock(const ModelLock &) = delete;
+  ModelLock &operator=(const ModelLock &) = delete;
+};
+
+}  // namespace casambi::mesh

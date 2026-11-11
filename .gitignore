@@ -1,0 +1,38 @@
+# PlatformIO
+.pio/
+
+# Compilation database (pio run -t compiledb) — lands in the project root, not .pio/, and
+# embeds absolute toolchain paths from whoever built it.
+compile_commands.json
+.cache/
+
+# Site-specific everything: real addresses, credentials, the network document, personal notes.
+# See RULE 0 in CLAUDE.md.
+local/*
+!local/README.md
+
+# Firmware credentials, including the Casambi network's address and password. The committed file
+# is include/secrets.h.example, which carries placeholders only.
+include/secrets.h
+
+# Serial capture
+logs/
+
+# Byte-compiled tools/. `python3 -m py_compile` leaves these beside the script.
+__pycache__/
+
+# Claude Code — machine-local overrides
+.claude/settings.local.json
+
+# Private agent context. CLAUDE.md is the public half of the project instructions and is bound by
+# RULE 0; CLAUDE.local.md is the private half and carries the infrastructure detail RULE 0 keeps
+# out of the tree. Claude Code loads both automatically. Never `git add -f` it.
+CLAUDE.local.md
+
+# Editors
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# macOS
+.DS_Store

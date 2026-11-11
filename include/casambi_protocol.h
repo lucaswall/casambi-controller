@@ -1,0 +1,204 @@
+#pragma once
+// Casambi Evolution framing: what goes over the one GATT characteristic, in both directions.
+// Reverse engineered by casambi-bt (github.com/lkempf/casambi-bt); this is a port of its
+// Evolution client, pinned byte for byte by test/test_protocol. Classic networks (protocol < 10)
+// are not supported.
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace casambi {
+
+constexpr const char *kServiceUuid = "0000fe4d-0000-1000-8000-00805f9b34fb";
+constexpr const char *kAuthCharUuid = "c9ffde48-ca5a-0001-ab83-8f519b482f77";
+constexpr uint16_t kManufacturerId = 963;
+
+constexpr uint8_t kMinProtocol = 10;
+constexpr uint8_t kMaxTestedProtocol = 11;
+
+enum class Packet : uint8_t { UnitState = 6, SwitchEvent = 7, NetworkConfig = 9 };
+
+enum class OpCode : uint8_t { SetLevel = 1, SetState = 48 };
+
+enum class TargetKind : uint8_t { All = 0, Unit = 1, Group = 2, Scene = 4 };
+
+struct Target {
+  TargetKind kind;
+  uint8_t id;
+  uint16_t code() const { return kind == TargetKind::All ? 0 : static_cast<uint16_t>(id << 8 | static_cast<uint8_t>(kind)); }
+};
+
+inline uint16_t be16(const uint8_t *p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
+
+inline void reverse32(const uint8_t in[32], uint8_t out[32]) {
+  for (int i = 0; i < 32; i++) out[i] = in[31 - i];
+}
+
+// The first read of the auth characteristic: type 1, the protocol version, then the device's
+// MTU, unit id and flags, and the 16-byte nonce the whole session is keyed on. Protocol 11
+// networks answer 0x2B in the version byte; casambi-bt accepts that without knowing why.
+struct DeviceInfo {
+  uint8_t mtu;
+  uint16_t unit;
+  uint16_t flags;
+  uint8_t nonce[16];
+};
+
+inline bool parse_first_response(const uint8_t *data, size_t len, uint8_t protocol, DeviceInfo &out) {
+  if (len < 23 || data[0] != 0x01) return false;
+  const bool version_ok = data[1] == protocol || (data[1] == 0x2B && (protocol == 10 || protocol == 11));
+  if (!version_ok) return false;
+  out.mtu = data[2];
+  out.unit = be16(data + 3);
+  out.flags = be16(data + 5);
+  memcpy(out.nonce, data + 7, 16);
+  return true;
+}
+
+// The device opens the key exchange with its P-256 public key, coordinates little-endian.
+// Returned big-endian, which is what the curve library takes.
+inline bool parse_device_pubkey(const uint8_t *data, size_t len, uint8_t x_be[32], uint8_t y_be[32]) {
+  if (len < 65 || data[0] != 0x02) return false;
+  reverse32(data + 1, x_be);
+  reverse32(data + 33, y_be);
+  return true;
+}
+
+constexpr size_t kKeyExchangeLen = 66;
+
+inline void key_exchange_response(const uint8_t x_be[32], const uint8_t y_be[32], uint8_t out[kKeyExchangeLen]) {
+  out[0] = 0x02;
+  reverse32(x_be, out + 1);
+  reverse32(y_be, out + 33);
+  out[65] = 0x01;
+}
+
+inline bool is_key_exchange_ack(const uint8_t *data, size_t len) { return len == 1 && data[0] == 0x03; }
+
+// Anything else of type 3 during the exchange is the device refusing it.
+inline bool is_key_exchange_refusal(const uint8_t *data, size_t len) { return len > 1 && data[0] == 0x03; }
+
+constexpr size_t kAuthPacketLen = 38;
+
+// Sent as packet 1, before any operation: counter, type 4, key id, SHA-256 digest.
+inline void auth_packet(uint8_t key_id, const uint8_t digest[32], uint8_t out[kAuthPacketLen]) {
+  out[0] = 1;
+  out[1] = out[2] = out[3] = 0;
+  out[4] = 0x04;
+  out[5] = key_id;
+  memcpy(out + 6, digest, 32);
+}
+
+constexpr size_t kOpHeaderLen = 9;
+constexpr size_t kMaxPayload = 63;
+// casambi-bt and the official app both use 5; the field is how many mesh hops the op may take.
+constexpr uint8_t kLifetime = 5;
+
+// flags (lifetime << 11 | payload length), op, origin, target, a zero word, payload; big-endian.
+inline size_t operation(uint16_t origin, OpCode op, Target target, const uint8_t *payload, size_t len,
+                        uint8_t *out, size_t cap) {
+  if (len > kMaxPayload || cap < kOpHeaderLen + len) return 0;
+  const uint16_t flags = static_cast<uint16_t>((kLifetime & 15) << 11 | len);
+  const uint16_t t = target.code();
+  out[0] = static_cast<uint8_t>(flags >> 8);
+  out[1] = static_cast<uint8_t>(flags);
+  out[2] = static_cast<uint8_t>(op);
+  out[3] = static_cast<uint8_t>(origin >> 8);
+  out[4] = static_cast<uint8_t>(origin);
+  out[5] = static_cast<uint8_t>(t >> 8);
+  out[6] = static_cast<uint8_t>(t);
+  out[7] = out[8] = 0;
+  memcpy(out + kOpHeaderLen, payload, len);
+  return kOpHeaderLen + len;
+}
+
+// An operation as sent: the counter (little-endian, also the nonce's counter), type 7, the op.
+inline size_t data_packet(uint32_t counter, const uint8_t *op, size_t len, uint8_t *out, size_t cap) {
+  if (cap < 5 + len) return 0;
+  for (int i = 0; i < 4; i++) out[i] = static_cast<uint8_t>(counter >> (8 * i));
+  out[4] = 0x07;
+  memcpy(out + 5, op, len);
+  return 5 + len;
+}
+
+// "00:00:5e:00:53:01" or "00005e005301", either case.
+inline bool parse_address(const char *s, uint8_t out[6]) {
+  int n = 0;
+  for (const char *p = s; *p; p++) {
+    if (*p == ':') continue;
+    int v;
+    if (*p >= '0' && *p <= '9') v = *p - '0';
+    else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
+    else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
+    else return false;
+    if (n >= 12) return false;
+    out[n / 2] = static_cast<uint8_t>(n % 2 ? out[n / 2] | v : v << 4);
+    n++;
+  }
+  return n == 12;
+}
+
+// What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
+// radio delivers it). The network's own advertiser carries the network address straight after
+// the company id; each unit also advertises under its own address, with the network address
+// 12 bytes in and its unit id right after. Field meanings beyond those are unknown.
+struct Advert {
+  bool network;  // the network's own address, the one to connect to
+  int16_t unit;  // the unit id a unit's advertisement names, -1 for the network's
+};
+
+inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network[6], Advert &out) {
+  if (len < 2 || md[0] != (kManufacturerId & 0xFF) || md[1] != (kManufacturerId >> 8)) return false;
+  const uint8_t *p = md + 2;
+  const size_t n = len - 2;
+  if (n >= 6 && memcmp(p, network, 6) == 0) {
+    out = {true, -1};
+    return true;
+  }
+  if (n >= 19 && memcmp(p + 12, network, 6) == 0) {
+    out = {false, p[18]};
+    return true;
+  }
+  return false;
+}
+
+struct UnitReport {
+  uint8_t id;
+  bool online;
+  bool on;
+  uint8_t priority;
+  const uint8_t *state;
+  uint8_t state_len;
+};
+
+// The body of a UnitState packet (after the type byte): a run of entries of id, flags, a
+// length/priority byte, up to three optional bytes the flags announce, the state itself and
+// trailing padding. Mirrors casambi-bt's loop, including that it stops once fewer than four bytes
+// remain — except that a state running past the end is refused, where Python's slicing would hand
+// on a truncated one. Returns false then; entries before it were emitted.
+template <class Emit>
+bool parse_unit_states(const uint8_t *data, size_t len, Emit &&emit) {
+  size_t pos = 0;
+  while (len >= 4 && pos <= len - 4) {
+    UnitReport r{};
+    r.id = data[pos];
+    const uint8_t flags = data[pos + 1];
+    r.state_len = static_cast<uint8_t>(((data[pos + 2] >> 4) & 15) + 1);
+    r.priority = data[pos + 2] & 15;
+    pos += 3;
+    r.online = flags & 2;
+    r.on = flags & 1;
+    if (flags & 4) pos++;
+    if (flags & 8) pos++;
+    if (flags & 16) pos++;
+    if (pos + r.state_len > len) return false;
+    r.state = data + pos;
+    pos += r.state_len;
+    pos += (flags >> 6) & 3;
+    emit(r);
+  }
+  return true;
+}
+
+}  // namespace casambi

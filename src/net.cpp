@@ -1,0 +1,89 @@
+#include "net.h"
+
+#include <Arduino.h>
+#include <ArduinoOTA.h>
+#include <WiFi.h>
+
+#include <ctime>
+
+#include "log.h"
+
+namespace casambi::net {
+namespace {
+
+constexpr const char *kNtpPrimary = "pool.ntp.org";
+constexpr const char *kNtpSecondary = "time.google.com";
+// Any time after the firmware was written: before NTP answers the clock reads 1970.
+constexpr time_t kEpochSane = 1767225600;  // 2026-01-01
+
+const char *g_hostname = "";
+const char *g_ota_password = "";
+void (*g_on_ota_start)() = nullptr;
+bool g_ota_ready = false;
+bool g_was_up = false;
+bool g_clock_logged = false;
+char g_ip[16] = "";
+
+void arm_ota() {
+  ArduinoOTA.setHostname(g_hostname);
+  ArduinoOTA.setPassword(g_ota_password);
+  ArduinoOTA.onStart([] {
+    logline("ota", "start");
+    if (g_on_ota_start) g_on_ota_start();
+  });
+  ArduinoOTA.onEnd([] { logline("ota", "done, rebooting"); });
+  ArduinoOTA.onError([](ota_error_t e) { logerror("ota", "error %u", static_cast<unsigned>(e)); });
+  ArduinoOTA.begin();  // also starts mDNS as <hostname>.local
+  g_ota_ready = true;
+  logline("ota", "ready at %s.local", g_hostname);
+}
+
+}  // namespace
+
+void begin(const char *hostname, const char *ssid, const char *password, const char *ota_password,
+           void (*on_ota_start)()) {
+  g_hostname = hostname;
+  g_ota_password = ota_password;
+  g_on_ota_start = on_ota_start;
+  WiFi.persistent(false);  // credentials come from secrets.h; nothing to keep in NVS
+  WiFi.setHostname(hostname);  // before mode(): the core applies it when the interface starts
+  WiFi.mode(WIFI_STA);
+  // Modem sleep stays on: ESP-IDF requires it while Bluetooth shares the radio.
+  WiFi.setSleep(true);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+  configTime(0, 0, kNtpPrimary, kNtpSecondary);  // SNTP starts with the link and keeps re-syncing
+  logline("wifi", "connecting as %s", hostname);
+}
+
+void loop() {
+  const bool up = connected();
+  if (up != g_was_up) {
+    g_was_up = up;
+    if (up) {
+      snprintf(g_ip, sizeof g_ip, "%s", WiFi.localIP().toString().c_str());
+      logline("wifi", "up, ip %s, rssi %d dBm", g_ip, static_cast<int>(WiFi.RSSI()));
+    } else {
+      g_ip[0] = '\0';
+      // The station reconnects on its own; mDNS and the OTA listener come back with it.
+      logerror("wifi", "lost, reconnecting");
+    }
+  }
+  if (up && !g_ota_ready) arm_ota();
+  if (g_ota_ready) ArduinoOTA.handle();
+  if (!g_clock_logged && clock_trusted()) {
+    g_clock_logged = true;
+    logline("clock", "NTP answered, unix %lld", static_cast<long long>(time(nullptr)));
+  }
+}
+
+bool connected() { return WiFi.status() == WL_CONNECTED; }
+
+// RSSI reads as a positive nonsense value while unassociated.
+int32_t rssi() { return connected() ? WiFi.RSSI() : 0; }
+
+const char *ip() { return g_ip; }
+
+bool clock_trusted() { return time(nullptr) >= kEpochSane; }
+
+}  // namespace casambi::net

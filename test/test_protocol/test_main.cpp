@@ -1,0 +1,221 @@
+// Framing against casambi-bt 0.4.0b5: the expected bytes come from its OperationsContextEvolution,
+// its key-exchange packing and its _parseUnitStates, run on the same inputs.
+
+#include <unity.h>
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "casambi_protocol.h"
+
+using namespace casambi;
+
+void setUp() {}
+void tearDown() {}
+
+static size_t unhex(const char *hex, uint8_t *out) {
+  size_t n = 0;
+  for (; hex[2 * n] && hex[2 * n + 1]; n++) {
+    unsigned v = 0;
+    sscanf(hex + 2 * n, "%2x", &v);
+    out[n] = static_cast<uint8_t>(v);
+  }
+  return n;
+}
+
+static void assert_hex(const char *expected, const uint8_t *got, size_t len) {
+  uint8_t want[256];
+  const size_t n = unhex(expected, want);
+  TEST_ASSERT_EQUAL_UINT(n, len);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(want, got, n);
+}
+
+void test_first_response_fields() {
+  uint8_t r[23];
+  unhex("010b5d002a0003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", r);
+  DeviceInfo info{};
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));
+  TEST_ASSERT_EQUAL_UINT8(0x5d, info.mtu);
+  TEST_ASSERT_EQUAL_UINT16(0x002a, info.unit);
+  TEST_ASSERT_EQUAL_UINT16(0x0003, info.flags);
+  TEST_ASSERT_EQUAL_HEX8(0xa0, info.nonce[0]);
+  TEST_ASSERT_EQUAL_HEX8(0xaf, info.nonce[15]);
+}
+
+void test_first_response_version_rules() {
+  uint8_t r[23];
+  unhex("012b5d002a0003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", r);
+  DeviceInfo info{};
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));  // the 0x2B protocol 11 answers
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 10, info));
+  r[1] = 0x0a;
+  TEST_ASSERT_FALSE(parse_first_response(r, sizeof r, 11, info));
+  r[1] = 0x0b;
+  r[0] = 0x02;
+  TEST_ASSERT_FALSE(parse_first_response(r, sizeof r, 11, info));
+  r[0] = 0x01;
+  TEST_ASSERT_FALSE(parse_first_response(r, 22, 11, info));
+}
+
+void test_device_pubkey_and_our_response() {
+  uint8_t note[65], x[32], y[32];
+  unhex("02edd48202b8e566df6c6ddf2b152c4f3aa2699e99968f27283944b6f017e617"
+        "0294576e30657c89f252965958c75ff4565a76a85aa83cda2d2d7197cbeb7d4a19", note);
+  TEST_ASSERT_TRUE(parse_device_pubkey(note, sizeof note, x, y));
+  TEST_ASSERT_EQUAL_HEX8(0x02, x[0]);  // little-endian on the wire, big-endian out
+  TEST_ASSERT_EQUAL_HEX8(0xed, x[31]);
+  TEST_ASSERT_FALSE(parse_device_pubkey(note, 64, x, y));
+  note[0] = 0x03;
+  TEST_ASSERT_FALSE(parse_device_pubkey(note, sizeof note, x, y));
+
+  uint8_t ox[32], oy[32], out[kKeyExchangeLen];
+  unhex("d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf3", ox);
+  unhex("50185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285", oy);
+  key_exchange_response(ox, oy, out);
+  assert_hex("02f39c58483add05d5eaba04735760165f469ea757ff5218081b3daa7c97935ad6"
+             "8512c9e9fc33c5c307d55bf05567dbfd73e45775133aea2162df7253895e185001",
+             out, sizeof out);
+}
+
+void test_key_exchange_ack_and_refusal() {
+  const uint8_t ack[] = {0x03}, refusal[] = {0x03, 0x01}, other[] = {0x05};
+  TEST_ASSERT_TRUE(is_key_exchange_ack(ack, 1));
+  TEST_ASSERT_FALSE(is_key_exchange_ack(refusal, 2));
+  TEST_ASSERT_TRUE(is_key_exchange_refusal(refusal, 2));
+  TEST_ASSERT_FALSE(is_key_exchange_refusal(ack, 1));
+  TEST_ASSERT_FALSE(is_key_exchange_ack(other, 1));
+}
+
+void test_auth_packet_layout() {
+  uint8_t digest[32], out[kAuthPacketLen];
+  unhex("0ad17c9e6f51cf39ad089fab14b11a58c6c1a87925b4aa559f3b7819942808c9", digest);
+  auth_packet(2, digest, out);
+  assert_hex("0100000004020ad17c9e6f51cf39ad089fab14b11a58c6c1a87925b4aa559f3b7819942808c9", out, sizeof out);
+}
+
+void test_operations_match_the_library() {
+  uint8_t out[32];
+  const uint8_t level[] = {0x80}, on[] = {0xff, 0x05}, scene[] = {0xff}, off[] = {0x00};
+  size_t n = operation(1, OpCode::SetLevel, {TargetKind::Unit, 12}, level, 1, out, sizeof out);
+  assert_hex("28010100010c01000080", out, n);
+  n = operation(2, OpCode::SetLevel, {TargetKind::Unit, 12}, on, 2, out, sizeof out);
+  assert_hex("28020100020c010000ff05", out, n);
+  n = operation(3, OpCode::SetLevel, {TargetKind::Scene, 11}, scene, 1, out, sizeof out);
+  assert_hex("28010100030b040000ff", out, n);
+  n = operation(4, OpCode::SetLevel, {TargetKind::All, 0}, off, 1, out, sizeof out);
+  assert_hex("28010100040000000000", out, n);
+}
+
+void test_set_state_opcode_and_limits() {
+  uint8_t out[80], payload[64] = {0x22, 0x03};
+  const size_t n = operation(0x1234, OpCode::SetState, {TargetKind::Unit, 7}, payload, 2, out, sizeof out);
+  assert_hex("2802301234070100002203", out, n);
+  TEST_ASSERT_EQUAL_UINT(0, operation(1, OpCode::SetState, {TargetKind::Unit, 7}, payload, 64, out, sizeof out));
+  TEST_ASSERT_EQUAL_UINT(0, operation(1, OpCode::SetState, {TargetKind::Unit, 7}, payload, 2, out, 10));
+}
+
+void test_data_packet_framing() {
+  uint8_t op[10], out[32];
+  unhex("28010100010c01000080", op);
+  const size_t n = data_packet(2, op, sizeof op, out, sizeof out);
+  assert_hex("020000000728010100010c01000080", out, n);
+  TEST_ASSERT_EQUAL_UINT(0, data_packet(2, op, sizeof op, out, 14));
+}
+
+struct Seen {
+  uint8_t id;
+  bool online, on;
+  std::vector<uint8_t> state;
+};
+
+void test_unit_states_match_the_library() {
+  uint8_t blob[64];
+  const size_t len = unhex("0c0310c801140200ff051f00aabbcc330743004400090300", blob);
+  std::vector<Seen> seen;
+  const bool whole = parse_unit_states(blob, len, [&](const UnitReport &r) {
+    seen.push_back({r.id, r.online, r.on, std::vector<uint8_t>(r.state, r.state + r.state_len)});
+  });
+  TEST_ASSERT_TRUE(whole);
+  TEST_ASSERT_EQUAL_UINT(4, seen.size());
+  TEST_ASSERT_EQUAL_UINT8(12, seen[0].id);
+  TEST_ASSERT_TRUE(seen[0].online && seen[0].on);
+  TEST_ASSERT_EQUAL_UINT(2, seen[0].state.size());
+  TEST_ASSERT_EQUAL_HEX8(0xc8, seen[0].state[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, seen[0].state[1]);
+  TEST_ASSERT_EQUAL_UINT8(20, seen[1].id);
+  TEST_ASSERT_TRUE(seen[1].online);
+  TEST_ASSERT_FALSE(seen[1].on);
+  TEST_ASSERT_EQUAL_HEX8(0xff, seen[1].state[0]);
+  TEST_ASSERT_EQUAL_UINT8(5, seen[2].id);  // three optional bytes skipped
+  TEST_ASSERT_EQUAL_HEX8(0x33, seen[2].state[0]);
+  TEST_ASSERT_EQUAL_UINT8(7, seen[3].id);  // one padding byte skipped
+  TEST_ASSERT_EQUAL_HEX8(0x44, seen[3].state[0]);
+}
+
+void test_a_state_running_past_the_end_is_refused() {
+  const uint8_t blob[] = {0x0c, 0x03, 0x00, 0xc8, 0x05, 0x03, 0x30, 0x01};  // second wants 4 bytes
+  int emitted = 0;
+  TEST_ASSERT_FALSE(parse_unit_states(blob, sizeof blob, [&](const UnitReport &) { emitted++; }));
+  TEST_ASSERT_EQUAL_INT(1, emitted);
+}
+
+void test_short_bodies_emit_nothing() {
+  const uint8_t blob[] = {0x0c, 0x03, 0x00};
+  int emitted = 0;
+  TEST_ASSERT_TRUE(parse_unit_states(blob, sizeof blob, [&](const UnitReport &) { emitted++; }));
+  TEST_ASSERT_TRUE(parse_unit_states(blob, 0, [&](const UnitReport &) { emitted++; }));
+  TEST_ASSERT_EQUAL_INT(0, emitted);
+}
+
+void test_addresses_parse_in_either_form() {
+  uint8_t a[6];
+  // RFC 7042's documentation range, so no real address ever sits in the tree.
+  TEST_ASSERT_TRUE(parse_address("00:00:5E:00:53:Af", a));
+  TEST_ASSERT_EQUAL_HEX8(0x5E, a[2]);
+  TEST_ASSERT_EQUAL_HEX8(0xAF, a[5]);
+  TEST_ASSERT_TRUE(parse_address("00005e0053af", a));
+  TEST_ASSERT_EQUAL_HEX8(0x53, a[4]);
+  TEST_ASSERT_FALSE(parse_address("00:00:5e:00:53", a));
+  TEST_ASSERT_FALSE(parse_address("00:00:5e:00:53:af:00", a));
+  TEST_ASSERT_FALSE(parse_address("00:00:5e:00:53:ag", a));
+  TEST_ASSERT_FALSE(parse_address("", a));
+}
+
+void test_adverts_tell_the_network_from_its_units() {
+  const uint8_t net[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x01};
+  uint8_t md[32];
+  Advert a{};
+  size_t n = unhex("c30300005e0053010b", md);  // the network's own: address and protocol
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
+  TEST_ASSERT_TRUE(a.network);
+  TEST_ASSERT_EQUAL_INT16(-1, a.unit);
+  n = unhex("c30300005e0053101fba0032000000005e005301", md);  // cut before the unit id
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  n = unhex("c30300005e0053101fba0032000000005e005301142b0000f2", md);
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
+  TEST_ASSERT_FALSE(a.network);
+  TEST_ASSERT_EQUAL_INT16(20, a.unit);
+  n = unhex("c3030102030405060b", md);  // another network
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  n = unhex("4c0000005e0053010b", md);  // another company
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_first_response_fields);
+  RUN_TEST(test_first_response_version_rules);
+  RUN_TEST(test_device_pubkey_and_our_response);
+  RUN_TEST(test_key_exchange_ack_and_refusal);
+  RUN_TEST(test_auth_packet_layout);
+  RUN_TEST(test_operations_match_the_library);
+  RUN_TEST(test_set_state_opcode_and_limits);
+  RUN_TEST(test_data_packet_framing);
+  RUN_TEST(test_unit_states_match_the_library);
+  RUN_TEST(test_a_state_running_past_the_end_is_refused);
+  RUN_TEST(test_short_bodies_emit_nothing);
+  RUN_TEST(test_addresses_parse_in_either_form);
+  RUN_TEST(test_adverts_tell_the_network_from_its_units);
+  return UNITY_END();
+}

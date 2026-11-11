@@ -1,0 +1,190 @@
+// The network document, from a synthetic cloud answer shaped like the real one (field names and
+// nesting from api.casambi.com's network PUT and fixture GET). No real network's data is here.
+
+#include <unity.h>
+
+#include <ArduinoJson.h>
+
+#include <cstring>
+#include <string>
+
+#include "network_doc.h"
+
+using namespace casambi;
+
+void setUp() {}
+void tearDown() {}
+
+static const char *kCloud = R"({
+  "status": "FETCHED", "revision": 160, "role": 3,
+  "network": {
+    "id": "abcdefghijklmnopqrstuvwxyz012345", "name": "Test", "revision": 160, "protocolVersion": 11,
+    "uuid": "000000000000", "grade": 1, "photos": [{"big": "blob"}], "grid": {"cells": []},
+    "keyStore": {"revision": 4, "nextKeyID": 4, "keys": [
+      {"id": 3, "type": 0, "role": 1, "name": "visitor", "key": "00112233445566778899aabbccddeeff"},
+      {"id": 2, "type": 0, "role": 3, "name": "manager", "key": "303132333435363738393a3b3c3d3e3f"},
+      {"id": 5, "type": 0, "role": 3, "name": "second manager", "key": "ffffffffffffffffffffffffffffffff"}]},
+    "units": [
+      {"deviceID": 12, "uuid": "01234567-89ab-cdef-0123-456789abcdef", "name": "Ceiling", "type": 526,
+       "firmware": 12800, "address": "aabbccddeeff", "position": 3, "settings": {"x": 1}},
+      {"deviceID": 3, "uuid": "11111111-2222-3333-4444-555555555555", "name": "Strip \"two\"", "type": 4031,
+       "firmware": 12800, "address": "a1a2a3a4a5a6"},
+      {"deviceID": 33, "uuid": "99999999-8888-7777-6666-555555555555", "name": "Switch", "type": 239,
+       "firmware": 9985}],
+    "scenes": [{"sceneID": 11, "name": "Evening", "units": [{"unit": 12}], "icon": 4},
+               {"sceneID": 2, "name": "Morning"}]
+  }
+})";
+
+static const char *kTed = R"({"id": 526, "model": "CBU-TED", "vendor": "Casambi", "stateLength": 2,
+  "controls": [{"type": "overheat", "offset": 0, "length": 2, "default": 0, "readonly": true},
+               {"type": "dimmer", "offset": 2, "length": 8, "default": 255, "readonly": false}]})";
+
+static const char *kTwo = R"({"id": 4031, "model": "CBU-PWM4 2xDIM", "stateLength": 2,
+  "controls": [{"type": "dimmer", "offset": 0, "length": 8, "default": 255, "readonly": false},
+               {"type": "dimmer", "offset": 8, "length": 8, "default": 255, "readonly": false}]})";
+
+// What src/cloud.cpp stores: the filtered network answer with the fixtures added beside it.
+static void stored(JsonDocument &doc, bool with_fixtures = true) {
+  JsonDocument filter;
+  network_filter(filter);
+  TEST_ASSERT_FALSE(deserializeJson(doc, kCloud, DeserializationOption::Filter(filter)));
+  if (!with_fixtures) return;
+  JsonDocument ff;
+  fixture_filter(ff);
+  for (const char *f : {kTed, kTwo}) {
+    JsonDocument one;
+    TEST_ASSERT_FALSE(deserializeJson(one, f, DeserializationOption::Filter(ff)));
+    doc["fixtures"].add(one);
+  }
+}
+
+static Network net;
+
+void test_filter_keeps_only_what_is_used() {
+  JsonDocument doc;
+  stored(doc, false);
+  std::string out;
+  serializeJson(doc, out);
+  TEST_ASSERT_NULL(strstr(out.c_str(), "photos"));
+  TEST_ASSERT_NULL(strstr(out.c_str(), "settings"));
+  TEST_ASSERT_NULL(strstr(out.c_str(), "address"));
+  TEST_ASSERT_NULL(strstr(out.c_str(), "icon"));
+  TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"keyStore\""));
+  TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"status\":\"FETCHED\""));
+}
+
+void test_loads_network_units_scenes_and_types() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_STRING("abcdefghijklmnopqrstuvwxyz012345", net.id);
+  TEST_ASSERT_EQUAL_UINT32(160, net.revision);
+  TEST_ASSERT_EQUAL_UINT8(11, net.protocol);
+  TEST_ASSERT_EQUAL_UINT8(3, net.nunits);
+  TEST_ASSERT_EQUAL_UINT8(2, net.ntypes);
+  TEST_ASSERT_EQUAL_UINT8(2, net.nscenes);
+  const Unit &ceiling = net.units[net.unit_index(12)];
+  TEST_ASSERT_EQUAL_STRING("Ceiling", ceiling.name);
+  TEST_ASSERT_EQUAL_STRING("12800", ceiling.firmware);
+  TEST_ASSERT_EQUAL_STRING("CBU-TED", net.type_of(ceiling)->model);
+  TEST_ASSERT_EQUAL(LightKind::Dimmer, light_kind(*net.type_of(ceiling)));
+  TEST_ASSERT_EQUAL(LightKind::Channels, light_kind(*net.type_of(net.units[net.unit_index(3)])));
+  TEST_ASSERT_NULL(net.type_of(net.units[net.unit_index(33)]));
+  TEST_ASSERT_EQUAL_STRING("Strip \"two\"", net.units[net.unit_index(3)].name);
+  TEST_ASSERT_EQUAL_STRING("Evening", net.scenes[net.scene_index(11)].name);
+  TEST_ASSERT_EQUAL_INT(-1, net.unit_index(99));
+}
+
+void test_highest_role_key_first_of_equals() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(2, net.key_id);
+  TEST_ASSERT_EQUAL_UINT8(16, net.key_len);
+  TEST_ASSERT_EQUAL_HEX8(0x30, net.key[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x3f, net.key[15]);
+}
+
+void test_fixture_controls() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  const FixtureType &t = net.types[0];
+  TEST_ASSERT_EQUAL_UINT16(526, t.id);
+  TEST_ASSERT_EQUAL_UINT8(2, t.state_len);
+  TEST_ASSERT_EQUAL(ControlType::Other, t.control[0].type);
+  TEST_ASSERT_TRUE(t.control[0].readonly);
+  TEST_ASSERT_EQUAL(ControlType::Dimmer, t.control[1].type);
+  TEST_ASSERT_EQUAL_UINT16(2, t.control[1].offset);
+  TEST_ASSERT_EQUAL_UINT32(255, t.control[1].def);
+}
+
+void test_missing_fixture_types_are_listed_once() {
+  JsonDocument doc;
+  stored(doc, false);
+  uint16_t ids[8];
+  const uint8_t n = missing_fixtures(doc.as<JsonVariantConst>(), ids, 8);
+  TEST_ASSERT_EQUAL_UINT8(3, n);
+  TEST_ASSERT_EQUAL_UINT16(526, ids[0]);
+  TEST_ASSERT_EQUAL_UINT16(4031, ids[1]);
+  TEST_ASSERT_EQUAL_UINT16(239, ids[2]);
+  stored(doc);
+  TEST_ASSERT_EQUAL_UINT8(1, missing_fixtures(doc.as<JsonVariantConst>(), ids, 8));
+}
+
+void test_refusals() {
+  JsonDocument doc;
+  stored(doc);
+  doc["network"]["protocolVersion"] = 9;
+  TEST_ASSERT_NOT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  stored(doc);
+  doc["network"]["keyStore"]["keys"].clear();
+  TEST_ASSERT_NOT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  stored(doc);
+  doc["network"]["keyStore"]["keys"][1]["key"] = "30313x";
+  TEST_ASSERT_NOT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  stored(doc);
+  doc["fixtures"][0]["controls"][1]["offset"] = 12;  // 12 + 8 bits overruns a 2-byte state
+  TEST_ASSERT_NOT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  stored(doc);
+  doc["network"]["units"][0]["deviceID"] = 300;
+  TEST_ASSERT_NOT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  JsonDocument empty;
+  TEST_ASSERT_NOT_NULL(load_network(empty.as<JsonVariantConst>(), net));
+}
+
+void test_the_stored_form_round_trips() {
+  JsonDocument doc;
+  stored(doc);
+  std::string text;
+  serializeJson(doc, text);
+  JsonDocument back;
+  TEST_ASSERT_FALSE(deserializeJson(back, text));
+  TEST_ASSERT_NULL(load_network(back.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(3, net.nunits);
+  TEST_ASSERT_LESS_THAN(1500, text.size());
+}
+
+void test_fixture_usable_checks_one_definition() {
+  JsonDocument f;
+  TEST_ASSERT_FALSE(deserializeJson(f, kTwo));
+  TEST_ASSERT_TRUE(fixture_usable(f.as<JsonObjectConst>()));
+  f["stateLength"] = 9;  // more state than the model holds
+  TEST_ASSERT_FALSE(fixture_usable(f.as<JsonObjectConst>()));
+  f["stateLength"] = 1;  // the second dimmer now lies outside the state
+  TEST_ASSERT_FALSE(fixture_usable(f.as<JsonObjectConst>()));
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_filter_keeps_only_what_is_used);
+  RUN_TEST(test_loads_network_units_scenes_and_types);
+  RUN_TEST(test_highest_role_key_first_of_equals);
+  RUN_TEST(test_fixture_controls);
+  RUN_TEST(test_missing_fixture_types_are_listed_once);
+  RUN_TEST(test_refusals);
+  RUN_TEST(test_the_stored_form_round_trips);
+  RUN_TEST(test_fixture_usable_checks_one_definition);
+  return UNITY_END();
+}

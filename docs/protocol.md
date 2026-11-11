@@ -1,0 +1,83 @@
+# Casambi Evolution, as this firmware speaks it
+
+Casambi publishes no protocol. This is the casambi-bt library's reverse engineering
+(github.com/lkempf/casambi-bt, version 0.4.0b5), restated as implemented here. Every byte layout
+below is pinned by a test whose expected values came from running that library's code.
+
+## The network
+
+A network is identified by a Bluetooth address. One unit at a time advertises it — service
+`0xFE4D`, manufacturer data (company 963) starting with that same address and the protocol
+version — and accepts the connection; which unit does so can change. Each unit also advertises
+under its own address, with the network address 12 bytes into its manufacturer data and its unit
+id right after (`parse_advert`, `test_adverts_tell_the_network_from_its_units`). The page lists
+both kinds under "Heard on the radio".
+
+Everything about a network — its units, their fixture types, scenes, and the keys — lives in the
+Casambi cloud. The board asks for it once and keeps it (see `include/network_doc.h`):
+
+| Request | Purpose |
+|---|---|
+| `GET /network/uuid/<address without colons>` | the network id |
+| `POST /network/<id>/session` `{password, deviceName}` | a session token |
+| `PUT /network/<id>/` `{formatVersion: 1, deviceName, revision}` + `X-Casambi-Session` | the network, or `UPTODATE` when `revision` is current |
+| `GET /fixture/<type id>` | a fixture type's controls (no session needed) |
+
+The session authenticates with the key of the highest role in the key store (the first of equals).
+
+## The session
+
+One GATT characteristic, `c9ffde48-ca5a-0001-ab83-8f519b482f77` in service `0xFE4D`, carries
+everything in both directions.
+
+1. **Read it.** `01 <protocol> <mtu> <unit:2 BE> <flags:2 BE> <nonce:16>`. Protocol 11 networks
+   answer `2B` in the version byte. `<unit>` is the unit serving this session.
+2. **Subscribe** to its notifications. The device sends `02 <x:32 LE> <y:32 LE>`, its P-256 key.
+3. **ECDH.** Reverse the shared X coordinate to little-endian, SHA-256 it, fold the hash:
+   `key[i] = h[i] ^ h[16+i]`. That 16-byte key is the session's AES key.
+4. **Write** `02 <our x:32 LE> <our y:32 LE> 01`. The device acknowledges with a lone `03`;
+   anything longer of type 3 is a refusal.
+5. **Authenticate**: packet 1 is `01000000 04 <key id> SHA-256(network key ‖ nonce ‖ session key)`,
+   sealed as below. The device answers with one sealed packet; a MAC that verifies is success.
+
+## Sealing
+
+`header(4) ‖ AES-CTR(body) ‖ AES-CMAC(header ‖ ciphertext)`, header in clear.
+
+- CTR: the 16-byte nonce with a 32-bit little-endian block counter in bytes 12–15, from zero.
+- Outgoing nonce: the device nonce with bytes 4–7 replaced by our packet counter (little-endian).
+  Packet 1 is the authentication; operations count up from 2.
+- Incoming nonce: the packet's own 4 header bytes, then bytes 4–15 of the device nonce.
+
+## Operations
+
+`<counter:4 LE> 07 <op>`, sealed, where `<op>` is
+
+`<flags:2 BE> <opcode> <origin:2 BE> <target:2 BE> 00 00 <payload>`
+
+- flags: `lifetime << 11 | payload length`, lifetime 5
+- origin: a counter from 1, per session
+- target: `id << 8 | kind` — unit 1, group 2, scene 4; `0` is every unit
+
+| What | Opcode | Payload |
+|---|---|---|
+| Level 0–255 (0 is off) | `SetLevel` 1 | `<level>` |
+| On at the last level | `SetLevel` 1 | `FF 05` (restore last level, use full time) |
+| Recall a scene | `SetLevel` 1, scene target | `FF` |
+| A unit's whole state | `SetState` 48 | the state bytes |
+
+## Incoming packets
+
+After decryption the first byte is the type: 6 unit states, 7 switch events (not used here),
+9 the network's configuration (ignored).
+
+A unit-state body is a run of entries: `id`, `flags`, a byte whose high nibble is the state
+length minus one, up to three optional bytes (flags `04`, `08`, `10`), the state, and
+`(flags >> 6) & 3` padding bytes. Flag `01` is on, `02` online.
+
+## State bytes
+
+A fixture type lists controls by bit offset and length, little-endian across the state bytes.
+A CBU-TED's 2-byte state is a 2-bit read-only overheat field and then an 8-bit dimmer at bit 2,
+so dimmer 200 over overheat `10` is `22 03`. A command that changes one control rewrites only that
+control's bits and sends the whole state, so read-only and unknown fields survive it.

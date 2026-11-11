@@ -1,0 +1,44 @@
+# Hardware
+
+## The board
+
+Any ESP32 with Bluetooth LE and 4 MB of flash: a Wemos ESP32, an ESP32 DevKit, anything on an
+ESP32-WROOM-32 module. Not an ESP8266 (no Bluetooth), not an ESP32-S2 (no Bluetooth). Nothing is
+wired to it; USB power is all it needs.
+
+| Pin | Use |
+|---|---|
+| `GPIO2` | on-board LED, lit when high: steady = session up, slow blink = WiFi only, fast blink = no WiFi |
+
+The LED is the only thing that says the board is working without opening the page. Boards that
+wire their LED to another pin show nothing; the page and the log are unaffected.
+
+## Where it goes
+
+**Among the lights, not where the network cable is.** The point of this board is a short radio
+path: Casambi units are low-power, and every wall between the controller and the unit it connects
+through costs link margin. The page's "Heard on the radio" lists every unit the board hears and
+how strongly; the gateway (the unit serving the session) should read better than -80 dBm.
+
+The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signal where it sits
+matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh
+session does not get. Keep both strong.
+
+## The radio settings
+
+| Setting | Value | Why |
+|---|---|---|
+| TX power | +9 dBm | the ESP32's maximum |
+| Connection interval | 30–50 ms | what the gateway prefers is 20–40 ms; a little longer leaves WiFi room |
+| Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
+| Gateway requests below 2 s | refused | the session keeps 4 s; the page counts refusals |
+| ATT MTU | 247 | whole unit-state packets in one notification |
+
+Every drop is logged with its Bluetooth disconnect reason and how long the session lasted; the
+page shows the last one, the longest session and how long the last reconnect took.
+
+## Running beside another controller
+
+A Casambi network accepts several clients (the app, a cloud gateway), but whether one unit accepts
+two Bluetooth connections at once is not known. Anything else holding a session with the same
+network may compete with this board for the unit serving the network address.

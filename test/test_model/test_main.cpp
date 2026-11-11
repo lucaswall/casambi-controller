@@ -1,0 +1,225 @@
+// State bits and light commands. The CBU-TED expectations come from casambi-bt 0.4.0b5's
+// setStateFromBytes/getStateAsBytes on the same fixture definition; the fixture layouts are the
+// published Casambi ones for each model.
+
+#include <unity.h>
+
+#include <cstring>
+#include <initializer_list>
+
+#include "casambi_model.h"
+
+using namespace casambi;
+
+void setUp() {}
+void tearDown() {}
+
+static FixtureType ted() {  // CBU-TED: a 2-bit read-only overheat flag, then an 8-bit dimmer
+  FixtureType t{};
+  t.id = 526;
+  t.state_len = 2;
+  t.controls = 2;
+  t.control[0] = {ControlType::Other, 0, 2, 0, true};
+  t.control[1] = {ControlType::Dimmer, 2, 8, 255, false};
+  return t;
+}
+
+static FixtureType two_channel() {  // CBU-PWM4 2xDIM
+  FixtureType t{};
+  t.id = 4031;
+  t.state_len = 2;
+  t.controls = 2;
+  t.control[0] = {ControlType::Dimmer, 0, 8, 255, false};
+  t.control[1] = {ControlType::Dimmer, 8, 8, 255, false};
+  return t;
+}
+
+static FixtureType relay() {  // CBU-ASD RELAY
+  FixtureType t{};
+  t.id = 5678;
+  t.state_len = 1;
+  t.controls = 1;
+  t.control[0] = {ControlType::OnOff, 0, 1, 1, false};
+  return t;
+}
+
+static Unit unit(uint8_t id, std::initializer_list<uint8_t> raw, bool on = true) {
+  Unit u{};
+  u.device_id = id;
+  u.type = 0;
+  u.reported = true;
+  u.online = true;
+  u.on = on;
+  uint8_t i = 0;
+  for (uint8_t b : raw) u.raw[i++] = b;
+  return u;
+}
+
+void test_bits_read_and_write_across_a_byte_boundary() {
+  const uint8_t raw[2] = {0x02, 0x01};
+  TEST_ASSERT_EQUAL_UINT32(64, get_bits(raw, 2, 2, 8));  // the library's ted_parsed_dimmer
+  TEST_ASSERT_EQUAL_UINT32(2, get_bits(raw, 2, 0, 2));
+  uint8_t out[2] = {0x02, 0x01};
+  set_bits(out, 2, 2, 8, 200);
+  TEST_ASSERT_EQUAL_HEX8(0x22, out[0]);  // the library's ted_state_dimmer200: 2203
+  TEST_ASSERT_EQUAL_HEX8(0x03, out[1]);
+}
+
+void test_bits_never_write_past_the_state() {
+  uint8_t raw[3] = {0, 0, 0xAA};
+  set_bits(raw, 2, 12, 8, 0xFF);
+  TEST_ASSERT_EQUAL_HEX8(0xF0, raw[1]);
+  TEST_ASSERT_EQUAL_HEX8(0xAA, raw[2]);
+  TEST_ASSERT_EQUAL_UINT32(0x0F, get_bits(raw, 2, 12, 8));
+}
+
+void test_light_kinds() {
+  TEST_ASSERT_EQUAL(LightKind::Dimmer, light_kind(ted()));
+  TEST_ASSERT_EQUAL(LightKind::Channels, light_kind(two_channel()));
+  TEST_ASSERT_EQUAL(LightKind::OnOff, light_kind(relay()));
+  FixtureType sw{};  // a battery switch: battery and revision, nothing to light
+  sw.state_len = 3;
+  sw.controls = 2;
+  sw.control[0] = {ControlType::Other, 0, 8, 0, true};
+  sw.control[1] = {ControlType::Other, 8, 16, 0, true};
+  TEST_ASSERT_EQUAL(LightKind::None, light_kind(sw));
+}
+
+void test_default_state_from_the_fixture() {
+  uint8_t out[kMaxState];
+  default_state(two_channel(), out);
+  TEST_ASSERT_EQUAL_HEX8(0xFF, out[0]);  // the library's defaults_2xdim: ffff
+  TEST_ASSERT_EQUAL_HEX8(0xFF, out[1]);
+  default_state(ted(), out);
+  TEST_ASSERT_EQUAL_UINT32(255, get_bits(out, 2, 2, 8));
+  TEST_ASSERT_EQUAL_UINT32(0, get_bits(out, 2, 0, 2));
+}
+
+void test_brightness_scaling() {
+  TEST_ASSERT_EQUAL_UINT8(200, to_brightness(200, 8));
+  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(1023, 10));
+  TEST_ASSERT_EQUAL_UINT8(0xF0, to_brightness(15, 4));
+  TEST_ASSERT_EQUAL_UINT32(15, from_brightness(255, 4));
+  TEST_ASSERT_EQUAL_UINT32(1020, from_brightness(255, 10));
+}
+
+void test_is_on_needs_the_flag_and_a_level() {
+  const FixtureType t = ted();
+  TEST_ASSERT_TRUE(unit_is_on(unit(1, {0x22, 0x03}), t));
+  TEST_ASSERT_FALSE(unit_is_on(unit(1, {0x22, 0x03}, false), t));
+  TEST_ASSERT_FALSE(unit_is_on(unit(1, {0x02, 0x00}), t));
+  TEST_ASSERT_TRUE(unit_is_on(unit(1, {0x01}), relay()));
+  TEST_ASSERT_FALSE(unit_is_on(unit(1, {0x00}), relay()));
+}
+
+void test_brightness_preserves_read_only_bits() {
+  const FixtureType t = ted();
+  const Action a = plan_light(unit(12, {0x02, 0x01}), t, -1, {true, 200});
+  TEST_ASSERT_TRUE(a.valid && a.state);
+  TEST_ASSERT_EQUAL(OpCode::SetState, a.op);
+  TEST_ASSERT_EQUAL_UINT8(12, a.target.id);
+  TEST_ASSERT_EQUAL_UINT8(2, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0x22, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x03, a.payload[1]);
+}
+
+void test_on_without_brightness_restores_the_last_level() {
+  const Action a = plan_light(unit(12, {0x02, 0x00}, false), ted(), -1, {true, -1});
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
+  TEST_ASSERT_EQUAL_UINT8(2, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x05, a.payload[1]);
+  TEST_ASSERT_FALSE(a.state);
+}
+
+void test_off_is_level_zero_for_a_dimmer_and_state_for_a_switch() {
+  Action a = plan_light(unit(12, {0x22, 0x03}), ted(), -1, {false, -1});
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
+  TEST_ASSERT_EQUAL_UINT8(1, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  a = plan_light(unit(12, {0x22, 0x03}), ted(), -1, {true, 0});
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  a = plan_light(unit(4, {0x01}), relay(), -1, {false, -1});
+  TEST_ASSERT_EQUAL(OpCode::SetState, a.op);
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  a = plan_light(unit(4, {0x00}, false), relay(), -1, {true, 128});
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);  // a switch has no level to set: plain turn-on
+}
+
+void test_a_channel_changes_only_its_own_bits() {
+  const FixtureType t = two_channel();
+  Action a = plan_light(unit(3, {0x10, 0x20}), t, 1, {true, 0x80});
+  TEST_ASSERT_EQUAL(OpCode::SetState, a.op);
+  TEST_ASSERT_EQUAL_HEX8(0x10, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x80, a.payload[1]);
+  a = plan_light(unit(3, {0x10, 0x20}), t, 0, {false, -1});
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x20, a.payload[1]);
+}
+
+void test_a_channel_turned_on_keeps_its_level_or_goes_full() {
+  const FixtureType t = two_channel();
+  Action a = plan_light(unit(3, {0x40, 0x00}), t, 0, {true, -1});
+  TEST_ASSERT_EQUAL_HEX8(0x40, a.payload[0]);
+  a = plan_light(unit(3, {0x40, 0x00}), t, 1, {true, -1});
+  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[1]);
+  TEST_ASSERT_FALSE(plan_light(unit(3, {0, 0}), t, 2, {true, -1}).valid);
+}
+
+void test_a_unit_never_reported_starts_from_its_defaults() {
+  Unit u = unit(3, {0, 0});
+  u.reported = false;
+  const Action a = plan_light(u, two_channel(), 0, {true, 0x10});
+  TEST_ASSERT_EQUAL_HEX8(0x10, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[1]);
+}
+
+void test_consecutive_channel_commands_build_on_each_other() {
+  const FixtureType t = two_channel();
+  Unit u = unit(3, {0x00, 0x00}, false);
+  apply_sent_state(u, t, plan_light(u, t, 0, {true, 0x30}));
+  TEST_ASSERT_TRUE(u.on);
+  apply_sent_state(u, t, plan_light(u, t, 1, {true, 0x60}));
+  TEST_ASSERT_EQUAL_HEX8(0x30, u.raw[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x60, u.raw[1]);
+  apply_sent_state(u, t, plan_light(u, t, 0, {false, -1}));
+  apply_sent_state(u, t, plan_light(u, t, 1, {false, -1}));
+  TEST_ASSERT_FALSE(u.on);
+}
+
+void test_level_commands_leave_the_local_state_alone() {
+  const FixtureType t = ted();
+  Unit u = unit(12, {0x22, 0x03});
+  apply_sent_state(u, t, plan_light(u, t, -1, {false, -1}));
+  TEST_ASSERT_TRUE(u.on);
+  TEST_ASSERT_EQUAL_HEX8(0x22, u.raw[0]);
+}
+
+void test_scene_recall() {
+  const Action a = plan_scene(11);
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
+  TEST_ASSERT_EQUAL(TargetKind::Scene, a.target.kind);
+  TEST_ASSERT_EQUAL_UINT16(0x0b04, a.target.code());
+  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[0]);
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_bits_read_and_write_across_a_byte_boundary);
+  RUN_TEST(test_bits_never_write_past_the_state);
+  RUN_TEST(test_light_kinds);
+  RUN_TEST(test_default_state_from_the_fixture);
+  RUN_TEST(test_brightness_scaling);
+  RUN_TEST(test_is_on_needs_the_flag_and_a_level);
+  RUN_TEST(test_brightness_preserves_read_only_bits);
+  RUN_TEST(test_on_without_brightness_restores_the_last_level);
+  RUN_TEST(test_off_is_level_zero_for_a_dimmer_and_state_for_a_switch);
+  RUN_TEST(test_a_channel_changes_only_its_own_bits);
+  RUN_TEST(test_a_channel_turned_on_keeps_its_level_or_goes_full);
+  RUN_TEST(test_a_unit_never_reported_starts_from_its_defaults);
+  RUN_TEST(test_consecutive_channel_commands_build_on_each_other);
+  RUN_TEST(test_level_commands_leave_the_local_state_alone);
+  RUN_TEST(test_scene_recall);
+  return UNITY_END();
+}

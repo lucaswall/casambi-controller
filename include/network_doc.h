@@ -1,0 +1,187 @@
+#pragma once
+// The network document: what the Casambi cloud says about the network, reduced to what the
+// controller uses, and the one format kept in flash. The board fetches it (src/cloud.cpp),
+// stores it as-is (src/store.cpp) and builds the model from it at every boot, so a board that
+// fetched once runs without the internet.
+//
+//   {"network": {id, name, revision, protocolVersion, keyStore: {keys: [{id, type, role, key}]},
+//                units: [{deviceID, uuid, name, type, firmware}], scenes: [{sceneID, name}]},
+//    "fixtures": [{id, model, stateLength, controls: [{type, offset, length, default, readonly}]}]}
+//
+// The keys are the network's credentials. The document never leaves the board; nothing serves
+// it, logs it or publishes it.
+
+#include <ArduinoJson.h>
+
+#include <cstdio>
+#include <cstring>
+
+#include "casambi_model.h"
+
+namespace casambi {
+
+// Applied to the cloud's answer as it streams in: the full network JSON is ~45 KB, most of it
+// per-unit settings and layout this firmware never reads.
+inline void network_filter(JsonDocument &f) {
+  f.clear();
+  JsonObject n = f["network"].to<JsonObject>();
+  n["id"] = true;
+  n["name"] = true;
+  n["revision"] = true;
+  n["protocolVersion"] = true;
+  JsonObject key = n["keyStore"]["keys"].add<JsonObject>();
+  key["id"] = true;
+  key["type"] = true;
+  key["role"] = true;
+  key["key"] = true;
+  JsonObject unit = n["units"].add<JsonObject>();
+  unit["deviceID"] = true;
+  unit["uuid"] = true;
+  unit["name"] = true;
+  unit["type"] = true;
+  unit["firmware"] = true;
+  JsonObject scene = n["scenes"].add<JsonObject>();
+  scene["sceneID"] = true;
+  scene["name"] = true;
+  f["status"] = true;
+}
+
+inline void fixture_filter(JsonDocument &f) {
+  f.clear();
+  f["id"] = true;
+  f["model"] = true;
+  f["stateLength"] = true;
+  JsonObject c = f["controls"].add<JsonObject>();
+  c["type"] = true;
+  c["offset"] = true;
+  c["length"] = true;
+  c["default"] = true;
+  c["readonly"] = true;
+}
+
+namespace doc_detail {
+
+inline void copy(char *out, size_t cap, const char *s) { snprintf(out, cap, "%s", s ? s : ""); }
+
+inline int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
+  t.id = j["id"] | 0;
+  copy(t.model, sizeof t.model, j["model"] | "");
+  t.state_len = j["stateLength"] | 0;
+  t.controls = 0;
+  if (t.id == 0 || t.state_len == 0 || t.state_len > kMaxState) return false;
+  for (JsonObjectConst c : j["controls"].as<JsonArrayConst>()) {
+    if (t.controls == kMaxControls) return false;
+    Control &ctl = t.control[t.controls++];
+    const char *type = c["type"] | "";
+    ctl.type = strcmp(type, "dimmer") == 0  ? ControlType::Dimmer
+               : strcmp(type, "onoff") == 0 ? ControlType::OnOff
+                                            : ControlType::Other;
+    ctl.offset = c["offset"] | 0;
+    ctl.length = c["length"] | 0;
+    ctl.def = c["default"] | 0;
+    ctl.readonly = c["readonly"] | false;
+    if (ctl.length == 0 || ctl.length > 32 || ctl.offset + ctl.length > t.state_len * 8) return false;
+  }
+  return true;
+}
+
+}  // namespace doc_detail
+
+// Whether a fixture definition fits the model: at most kMaxState bytes of state and kMaxControls
+// controls, each inside the state.
+inline bool fixture_usable(JsonObjectConst j) {
+  FixtureType t{};
+  return doc_detail::parse_fixture(j, t);
+}
+
+// Builds the model; nullptr on success, otherwise why not. On failure `out` is unusable.
+inline const char *load_network(JsonVariantConst doc, Network &out) {
+  memset(&out, 0, sizeof out);
+  JsonObjectConst n = doc["network"];
+  if (n.isNull()) return "no network object";
+  doc_detail::copy(out.id, sizeof out.id, n["id"] | "");
+  doc_detail::copy(out.name, sizeof out.name, n["name"] | "");
+  out.revision = n["revision"] | 0;
+  out.protocol = n["protocolVersion"] | 0;
+  if (out.protocol < kMinProtocol) return "not an Evolution network (protocol below 10)";
+
+  // The highest role wins, the first of equals: casambi-bt's KeyStore.getKey().
+  int best_role = -1;
+  const char *best_key = nullptr;
+  for (JsonObjectConst k : n["keyStore"]["keys"].as<JsonArrayConst>()) {
+    const int role = k["role"] | -1;
+    if (role > best_role && k["key"].is<const char *>()) {
+      best_role = role;
+      best_key = k["key"];
+      out.key_id = k["id"] | 0;
+    }
+  }
+  if (!best_key) return "no key in the key store";
+  const size_t hex = strlen(best_key);
+  if (hex == 0 || hex % 2 || hex / 2 > kMaxKey) return "key is not hex of a usable length";
+  for (size_t i = 0; i < hex / 2; i++) {
+    const int hi = doc_detail::hex_nibble(best_key[2 * i]), lo = doc_detail::hex_nibble(best_key[2 * i + 1]);
+    if (hi < 0 || lo < 0) return "key is not hex";
+    out.key[i] = static_cast<uint8_t>(hi << 4 | lo);
+  }
+  out.key_len = static_cast<uint8_t>(hex / 2);
+
+  for (JsonObjectConst f : doc["fixtures"].as<JsonArrayConst>()) {
+    if (out.ntypes == kMaxTypes) return "too many fixture types";
+    if (!doc_detail::parse_fixture(f, out.types[out.ntypes])) return "a fixture definition is malformed";
+    out.ntypes++;
+  }
+
+  for (JsonObjectConst u : n["units"].as<JsonArrayConst>()) {
+    if (out.nunits == kMaxUnits) return "too many units";
+    const int id = u["deviceID"] | -1;
+    if (id < 0 || id > 255) return "a unit id is out of range";
+    Unit &unit = out.units[out.nunits++];
+    unit.device_id = static_cast<uint8_t>(id);
+    doc_detail::copy(unit.uuid, sizeof unit.uuid, u["uuid"] | "");
+    doc_detail::copy(unit.name, sizeof unit.name, u["name"] | "");
+    if (u["firmware"].is<const char *>()) {
+      doc_detail::copy(unit.firmware, sizeof unit.firmware, u["firmware"].as<const char *>());
+    } else {
+      snprintf(unit.firmware, sizeof unit.firmware, "%ld", static_cast<long>(u["firmware"] | 0L));
+    }
+    unit.type_id = u["type"] | 0;
+    unit.type = -1;
+    for (uint8_t t = 0; t < out.ntypes; t++) {
+      if (out.types[t].id == unit.type_id) unit.type = static_cast<int8_t>(t);
+    }
+    if (unit.uuid[0] == '\0') return "a unit has no uuid";
+  }
+
+  for (JsonObjectConst s : n["scenes"].as<JsonArrayConst>()) {
+    if (out.nscenes == kMaxScenes) return "too many scenes";
+    const int id = s["sceneID"] | -1;
+    if (id < 0 || id > 255) return "a scene id is out of range";
+    Scene &scene = out.scenes[out.nscenes++];
+    scene.id = static_cast<uint8_t>(id);
+    doc_detail::copy(scene.name, sizeof scene.name, s["name"] | "");
+  }
+  return nullptr;
+}
+
+// The fixture type ids the units reference but the document does not define yet.
+inline uint8_t missing_fixtures(JsonVariantConst doc, uint16_t *out, uint8_t cap) {
+  uint8_t n = 0;
+  for (JsonObjectConst u : doc["network"]["units"].as<JsonArrayConst>()) {
+    const uint16_t type = u["type"] | 0;
+    bool known = false;
+    for (JsonObjectConst f : doc["fixtures"].as<JsonArrayConst>()) known |= (f["id"] | 0) == type;
+    for (uint8_t i = 0; i < n; i++) known |= out[i] == type;
+    if (!known && type != 0 && n < cap) out[n++] = type;
+  }
+  return n;
+}
+
+}  // namespace casambi
