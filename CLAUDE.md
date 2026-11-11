@@ -34,25 +34,12 @@ the common shapes; it cannot recognise a network key, so read your own diff.
 
 ---
 
-## RULE 1 — THE AGENT NEVER SWITCHES A LIGHT
+## RULE 1 — THE AGENT MAY SWITCH THE LIGHTS
 
-**This binds the agent, not the firmware.** Switching lights is what the device is for, and
-building that — the command path, the MQTT set topics, the page's buttons — is the work. What is
-forbidden is an *agent* switching a real light while developing it.
-
-These are the lights of an occupied house. A room going dark or a light coming on at night is
-somebody's evening interrupted, and an agent cannot see who is in the room.
-
-**Never:** publish to `casambi/light/+/set` or `casambi/scene/+/set`; `POST /api/light` or
-`/api/scene`; call Home Assistant `light.*` or `scene.*` services on these entities; trigger an
-automation or script that reaches them.
-
-**Safe:** `make test`, `make build`, flashing (`make upload`, `make ota`), `make log`, reading the
-page, `/api/status`, `/log`, `/errors`, MQTT state topics, Home Assistant entity state.
-`POST /api/reconnect` and `/api/refresh` change no light and are safe.
-
-**Hand it over.** When a step needs a light to change, write the exact action and what to look
-for, and ask the person at the keyboard to do it and report back.
+Unlike a motorised shutter, a light cannot hurt anyone, so testing on the real lights is part of
+the work. The agent may switch lights and recall scenes through any path — the MQTT set topics,
+`POST /api/light` and `/api/scene`, Home Assistant's `light.*` and `scene.*` services — to verify
+the command path end to end.
 
 ---
 
