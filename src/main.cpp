@@ -125,15 +125,28 @@ static bool load_stored() {
   return store::load(doc) && use_network(doc);
 }
 
+// A cloud check that needs the heap Bluetooth would hold: this boot checks first. Bounded, so a
+// WiFi or cloud outage cannot keep the lights' link down.
+static bool hold_mesh = false;
+static constexpr uint32_t kHoldMeshMs = 120000;
+
 static void start_mesh() {
-  if (!address_ok || !network_loaded || mesh::started()) return;
+  if (hold_mesh || !address_ok || !network_loaded || mesh::started()) return;
   mesh::begin(&network, address);
+}
+
+static void release_mesh(const char *why) {
+  if (!hold_mesh) return;
+  hold_mesh = false;
+  logline("boot", "starting Bluetooth: %s", why);
+  start_mesh();
 }
 
 static void cloud_failed(const char *why) {
   schedule.failed(millis(), network_loaded);
   snprintf(cloud_text, sizeof cloud_text, "failed: %s", why);
   logerror("cloud", "%s", why);
+  release_mesh("the cloud check failed; the stored network is used");
 }
 
 // Before the reboot: after it only the new revision is at hand, and what left cannot be seen in it.
@@ -148,11 +161,33 @@ static void retract_gone(const JsonDocument &doc) {
 
 // Blocks for a few seconds of HTTPS. A changed network is only ever picked up by a reboot: the
 // mesh task and MQTT hold pointers into the model, and a fresh start re-announces everything.
+// What a TLS session needs beside everything else: two 16 KB record buffers and the handshake.
+// Measured on the board: a fetch that started below these starved the heap.
+static constexpr uint32_t kTlsFreeMin = 55000;
+static constexpr uint32_t kTlsBlockMin = 20000;
+
 static void check_cloud() {
   // Before an OTA image is kept, the reboot a changed network takes would roll the image back.
-  if (network_loaded && !image_kept) return;
+  if (network_loaded && !image_kept && !hold_mesh) return;
   // After net::loop() has seen WiFi up: OTA, mDNS and the clock start there, not hours later.
   if (!net::ota_ready() || !net::connected() || !address_ok || !schedule.due(millis(), cloud_asked, network_loaded)) return;
+  // Beside Bluetooth only with the heap a TLS session needs. A check that must happen reboots to
+  // run before Bluetooth starts; a routine one waits for that or for a boot.
+  if (mesh::started() && (ESP.getFreeHeap() < kTlsFreeMin || ESP.getMaxAllocHeap() < kTlsBlockMin)) {
+    const unsigned free_kb = ESP.getFreeHeap() / 1024, block_kb = ESP.getMaxAllocHeap() / 1024;
+    if (cloud_asked) {
+      logline("cloud", "%u KB free, largest block %u KB beside Bluetooth: rebooting to check before it starts", free_kb,
+              block_kb);
+      restart::fetch_first_next_boot();
+      reboot_cleanly("a cloud check needs the memory Bluetooth holds");
+    }
+    schedule.postpone(millis());
+    snprintf(cloud_text, sizeof cloud_text,
+             "routine check skipped: %u KB free, largest block %u KB beside Bluetooth; Fetch reboots to check",
+             free_kb, block_kb);
+    logline("cloud", "%s", cloud_text);
+    return;
+  }
   cloud_asked = false;
   logline("cloud", "checking the network (holding revision %u)", (unsigned)network.revision);
   const uint32_t started = millis();
@@ -175,6 +210,7 @@ static void check_cloud() {
     schedule.succeeded(millis());
     snprintf(cloud_text, sizeof cloud_text, "up to date at revision %u", (unsigned)network.revision);
     logline("cloud", "%s", cloud_text);
+    release_mesh("the stored network is up to date");
     return;
   }
   const bool stored = store::save(doc);
@@ -303,6 +339,11 @@ void setup() {
   store::begin();
   network_loaded = load_stored();
   if (!network_loaded) logline("boot", "no stored network: fetching it from the cloud once WiFi is up");
+  if (network_loaded && restart::fetch_first()) {
+    hold_mesh = true;
+    cloud_asked = true;
+    logline("boot", "checking the cloud before Bluetooth starts, %u s at most", (unsigned)(kHoldMeshMs / 1000));
+  }
   if (network_loaded) {
     snprintf(cloud_text, sizeof cloud_text, "using the stored revision %u; cloud not checked yet",
              (unsigned)network.revision);
@@ -322,6 +363,7 @@ void loop() {
   ha_mqtt::loop();
   refresh_on_refusal();
   check_cloud();
+  if (hold_mesh && millis() > kHoldMeshMs) release_mesh("the cloud check did not run in time");
   keep_image();
   reboot_if_asked();
   led();

@@ -36,6 +36,15 @@ struct CloudSchedule {
     last_try = now;
   }
 
+  // Not checked, by choice: the next routine check waits a full period, and nothing reads as a
+  // failure or as a fetch.
+  void postpone(uint32_t now) {
+    tried = true;
+    failing = false;
+    last_try = ok_at = now;
+    wait_ms = kRetryMs;
+  }
+
   void succeeded(uint32_t now) {
     tried = done = true;
     failing = false;

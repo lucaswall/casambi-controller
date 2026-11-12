@@ -79,6 +79,17 @@ void test_the_daily_check_survives_the_millis_rollover() {
   TEST_ASSERT_TRUE(s.due(S::kEveryMs - 1001, false, true));
 }
 
+// Skipped by choice (no heap beside Bluetooth): not a failure, and the next try is a full period on.
+void test_a_postponed_check_waits_a_full_period() {
+  CloudSchedule s;
+  s.succeeded(0);
+  s.postpone(1000);
+  TEST_ASSERT_FALSE(s.failing);
+  TEST_ASSERT_FALSE(s.due(1000 + CloudSchedule::kEveryMs - 1, false, true));
+  TEST_ASSERT_TRUE(s.due(1000 + CloudSchedule::kEveryMs, false, true));
+  TEST_ASSERT_TRUE(s.due(1000 + CloudSchedule::kAskedMs, true, true));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_the_first_check_runs_at_once);
@@ -89,5 +100,6 @@ int main() {
   RUN_TEST(test_the_wait_counts_from_the_end_of_an_attempt);
   RUN_TEST(test_asking_skips_the_backoff_but_not_the_spacing);
   RUN_TEST(test_the_daily_check_survives_the_millis_rollover);
+  RUN_TEST(test_a_postponed_check_waits_a_full_period);
   return UNITY_END();
 }

@@ -577,7 +577,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
   },
   "/api/refresh": {
    "post": {
-    "summary": "Fetch the network document from the Casambi cloud now. A changed network reboots the board to load it.",
+    "summary": "Check the network in the Casambi cloud. A TLS session needs heap that Bluetooth holds: without enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board to load it.",
     "responses": {
      "202": {
       "description": "Fetching",

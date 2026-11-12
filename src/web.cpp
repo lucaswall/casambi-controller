@@ -1171,7 +1171,10 @@ void start() {
     if (!same_origin()) return;
     logline("web", "network refresh asked for");
     g_hooks.refresh_network();
-    reply_json(202, true, "fetching", "fetching the network from the cloud");
+    reply_json(202, true, "fetching",
+               mesh::started() ? "checking the cloud; if the heap beside Bluetooth is too small, the board reboots to check "
+                                 "before Bluetooth starts"
+                               : "fetching the network from the cloud");
   });
   route("/api/reboot", HTTP_POST, reboot);
   server.onNotFound([] { reply_json(404, false, nullptr, "not found; GET /api lists the endpoints"); });

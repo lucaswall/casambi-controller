@@ -82,8 +82,8 @@ pass `boot=`: without it, a reboot that logged more lines than your `since` goes
 | `truncated` | Present only when a section ran out of memory: its name; that section is `null` |
 
 **`restart_cause`** names a restart the firmware did on purpose: `asked for over the web API`,
-`the network changed in the cloud`, `an OTA update`, `an OTA upload failed`, `the main loop
-stalled` or `the mesh task stalled`. It is `null` after a power-on, a brownout, a crash, a
+`the network changed in the cloud`, `a cloud check needs the memory Bluetooth holds`, `an OTA
+update`, `an OTA upload failed`, `the main loop stalled` or `the mesh task stalled`. It is `null` after a power-on, a brownout, a crash, a
 hardware watchdog or the reset button; `reset` says which of those it was. `boots` counts boots
 since the last power-on or brownout: a crash loop shows here.
 
@@ -109,7 +109,7 @@ build's ELF.
 | `POST /api/reconnect` | none: end the Bluetooth session and start over |
 | `POST /api/connect` | `via=<unit id>` heard as a node, or `via=network` |
 | `POST /api/survey` | none: listen for every advertiser for ~10 s; read `heard[]` after |
-| `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation); a changed network reboots the board |
+| `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation). A TLS session needs heap that Bluetooth holds: when there is not enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board too |
 | `POST /api/reboot` | none (below) |
 
 Parameters go in the query string. Light, group and scene commands reply

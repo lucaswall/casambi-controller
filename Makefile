@@ -49,14 +49,16 @@ upload: stamp ## Compile and flash over USB
 	pio run -e esp32 -t upload $(PIOFLAGS)
 
 # PlatformIO splits upload_flags on ", " and " ;" and SCons expands $, so a password with anything
-# else reaches espota mangled and fails as a wrong one. Checked here, never echoed.
+# else reaches espota mangled and fails as a wrong one. Checked here, never echoed; espota's debug
+# line prints its options, password included, so its output is masked.
 ota: stamp ## Flash over WiFi: make ota OTA_HOST=<hostname-or-ip>
 	@test -n "$(OTA_HOST)" || { echo "error: set OTA_HOST=<hostname-or-ip>"; exit 1; }
 	@test -f include/secrets.h || { echo "error: include/secrets.h missing"; exit 1; }
 	@pw="$$(sed -n 's/^#define OTA_PASSWORD[[:space:]]*"\(.*\)".*/\1/p' include/secrets.h)"; \
 	[[ "$$pw" =~ ^[A-Za-z0-9._-]+$$ ]] \
 		|| { echo "error: OTA_PASSWORD in include/secrets.h may use only A-Z a-z 0-9 . _ -"; exit 1; }; \
-	OTA_HOST="$(OTA_HOST)" OTA_PASSWORD="$$pw" pio run -e esp32-ota -t upload
+	set -o pipefail; OTA_HOST="$(OTA_HOST)" OTA_PASSWORD="$$pw" pio run -e esp32-ota -t upload 2>&1 \
+		| sed -u -E "s/auth=('[^']*'|[^ ,)]*)/auth=***/g"
 
 run: upload  ## Flash, then reset and capture the boot banner — the usual edit/verify loop
 	@$(MAKE) --no-print-directory log RESET=1 PORT=$(UPLOAD_PORT)
