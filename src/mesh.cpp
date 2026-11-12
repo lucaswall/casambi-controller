@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 // Tells the core this firmware uses BLE: otherwise its startup releases the BLE controller's memory,
 // as for a sketch with no Bluetooth, and NimBLE's controller init fails later.
 #include <esp32-hal-alloc-ble-mem.h>
@@ -134,6 +135,7 @@ PendingCommands g_pending;
 LinkPolicy g_policy;
 bool g_reply_written = false;
 bool g_never_linked = false;  // this attempt's connection request went out and no link formed
+void save_last();
 const char *g_kex_why = "";  // what a flip of the key-exchange form names, after a failed step
 char g_why[160];             // what ended the attempt, for a cool-down's log line
 int16_t g_via_unit = kNoUnit;
@@ -1567,6 +1569,7 @@ End serve() {
         g_nodes.on_lasting();
         g_stats.node_failures = g_nodes.node_failures();
       }
+      save_last();
       if (!g_policy.locked()) {
         g_policy.on_lasting();
         note_form();
@@ -1686,6 +1689,70 @@ void after_nodes(const Attempt &a) {
   }
   if (o.cooled) logline("mesh", "unit %d's own address cooled for %u min: %s", unit, (unsigned)(kCoolMs / 60000), g_why);
   if (o.fell_back) logline("mesh", "%u node attempts failed: back to the network address", kFallbackAfter);
+}
+
+// The last lasting session's target, kept in NVS for the next boot: from one spot only some units
+// link at all, and the strongest advertisements are not always among them.
+constexpr char kPrefs[] = "mesh";
+constexpr char kLastKey[] = "last";
+constexpr uint8_t kLastVersion = 1;
+Via g_saved{};
+bool g_has_saved = false;
+
+void describe(const Via &v, char *out, size_t cap) {
+  if (v.unit < 0) {
+    snprintf(out, cap, "the network address");
+  } else {
+    snprintf(out, cap, "unit %d's own address", v.unit);
+  }
+}
+
+void load_last() {
+  Preferences prefs;
+  if (!prefs.begin(kPrefs, true)) return;  // never written: the namespace does not exist yet
+  uint8_t b[10];
+  const size_t n = prefs.getBytes(kLastKey, b, sizeof b);
+  prefs.end();
+  if (n != sizeof b || b[0] != kLastVersion) return;
+  Via v{};
+  memcpy(v.addr, b + 1, 6);
+  v.type = b[7];
+  v.unit = static_cast<int16_t>(b[8] | (b[9] << 8));
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_nodes.remember(v, millis());
+  }
+  g_saved = v;
+  g_has_saved = true;
+  char what[32];
+  describe(v, what, sizeof what);
+  logline("mesh", "last lasting session from an earlier boot: %s, dialled first once heard", what);
+}
+
+void save_last() {
+  Via v;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    if (!g_nodes.last_lasting(v)) return;
+  }
+  if (g_has_saved && memcmp(v.addr, g_saved.addr, 6) == 0 && v.type == g_saved.type && v.unit == g_saved.unit) return;
+  uint8_t b[10] = {kLastVersion};
+  memcpy(b + 1, v.addr, 6);
+  b[7] = v.type;
+  b[8] = static_cast<uint8_t>(v.unit & 0xFF);
+  b[9] = static_cast<uint8_t>((v.unit >> 8) & 0xFF);
+  Preferences prefs;
+  const bool ok = prefs.begin(kPrefs, false) && prefs.putBytes(kLastKey, b, sizeof b) == sizeof b;
+  prefs.end();
+  char what[32];
+  describe(v, what, sizeof what);
+  if (!ok) {
+    logerror("mesh", "could not keep %s for later boots", what);
+    return;
+  }
+  g_saved = v;
+  g_has_saved = true;
+  logline("mesh", "kept %s for later boots", what);
 }
 
 void run_probe() {
@@ -1872,6 +1939,7 @@ void begin(Network *network, const uint8_t address[6]) {
   g_client->setClientCallbacks(&g_client_callbacks, false);
   g_client->setConnectTimeout(kConnectTimeoutMs);
   g_client->setConnectRetries(kConnectRetries);
+  load_last();
   xTaskCreatePinnedToCore(task, "mesh", kStackBytes, nullptr, kPriority, &g_task, kCore);
   logline("mesh", "started: interval %u-%ums, supervision %ums asked, tx %d dBm", kIntervalMin * 5 / 4,
           kIntervalMax * 5 / 4, kSupervision * 10, kTxPowerDbm);

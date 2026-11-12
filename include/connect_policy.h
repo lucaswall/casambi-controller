@@ -296,6 +296,21 @@ class NodePolicy {
     return o;
   }
 
+  // A last lasting target kept from an earlier boot: dialled first once it is heard again, and
+  // kept like any other.
+  void remember(const Via &v, uint32_t now) {
+    sticky_ = v;
+    has_sticky_ = true;
+    sticky_misses_ = 0;
+    recheck_ = true;
+    recheck_at_ = now;
+  }
+
+  bool last_lasting(Via &out) const {
+    if (has_sticky_) out = sticky_;
+    return has_sticky_;
+  }
+
   void on_lasting() {
     failures_ = 0;
     recheck_ = false;

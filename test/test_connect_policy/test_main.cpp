@@ -452,6 +452,26 @@ void test_any_other_failure_through_a_proven_target_ends_its_claim() {
   TEST_ASSERT_EQUAL_UINT8(0, nodes.sticky_misses());
 }
 
+void test_a_target_from_an_earlier_boot_is_dialled_once_heard() {
+  lights_for_units_1_to_20();
+  node(1, 7, -60);
+  node(2, 8, -63);  // within 6 dB of the strongest: a remembered target is not outshouted
+  Via v{};
+  memcpy(v.addr, table[2].addr, 6);
+  v.unit = 8;
+  nodes.remember(v, kNow);
+  TEST_ASSERT_EQUAL(Why::Strongest, choose(kNow + 100).why);  // not heard since the boot
+  TEST_ASSERT_EQUAL_INT16(7, choose(kNow + 100).via.unit);
+  table[2].seen = kNow + 200;
+  const Choice c = choose(kNow + 300);
+  TEST_ASSERT_EQUAL(Why::Sticky, c.why);
+  TEST_ASSERT_EQUAL_INT16(8, c.via.unit);
+  TEST_ASSERT_TRUE(attempt(kNeverLinked, kNow + 300).kept);
+  Via out{};
+  TEST_ASSERT_TRUE(nodes.last_lasting(out));
+  TEST_ASSERT_EQUAL_INT16(8, out.unit);
+}
+
 void test_a_cool_down_ends_across_the_clock_rollover() {
   lights_for_units_1_to_20();
   const uint32_t at = UINT32_MAX - 1000;
@@ -541,6 +561,7 @@ int main() {
   RUN_TEST(test_a_dial_that_never_links_cools_a_unit_not_yet_proven);
   RUN_TEST(test_a_lasting_session_clears_the_misses);
   RUN_TEST(test_any_other_failure_through_a_proven_target_ends_its_claim);
+  RUN_TEST(test_a_target_from_an_earlier_boot_is_dialled_once_heard);
   RUN_TEST(test_a_cool_down_ends_across_the_clock_rollover);
   RUN_TEST(test_a_full_cool_down_list_gives_up_the_one_ending_first);
   RUN_TEST(test_a_unit_answering_for_another_is_distrusted);
