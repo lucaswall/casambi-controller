@@ -152,6 +152,14 @@ result, with the interval, latency and timeout the link settled on, and the log 
 A probe that links where the session's dial does not points at the parameters; one that fails
 the same way points elsewhere. One waits at a time: a second answers 409.
 
+`watch=1` tells a request the peer missed from one it received. The probe listens 5 s for the
+target's advertisements, sends the request with no redials, counts the advertisements until the
+link forms or fails, then listens 5 s more (`link.probe.watch`: `before`, `during`, `after`, each
+with `adverts`, `ms` and `first_ms`). A peer that received the request stops advertising that
+address until about six connection intervals have passed; one that missed it keeps advertising.
+With `interval_min=interval_max=3200` (4 s) the pause is about 24 s. Watch the network address:
+a unit keeps advertising its own address while connected, but not the network's.
+
 ### Did the light change?
 
 `sent` means the command was handed to the radio task while the link was up, not that the light

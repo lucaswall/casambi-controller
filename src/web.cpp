@@ -393,6 +393,21 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       number_or_null(o["interval"], pr.connected, pr.interval);
       number_or_null(o["latency"], pr.connected, pr.latency);
       number_or_null(o["timeout"], pr.connected, pr.timeout);
+    if (pr.asked.watch && pr.done) {
+      JsonObject w = o["watch"].to<JsonObject>();
+      w["requested"] = pr.requested;
+      w["request_ms"] = pr.request_ms;
+      number_or_null(w["window_ms"], pr.requested, pr.window_ms);
+      static const char *const kStretch[] = {"before", "during", "after"};
+      for (int i = 0; i < 3; i++) {
+        JsonObject st = w[kStretch[i]].to<JsonObject>();
+        st["adverts"] = pr.heard[i];
+        st["ms"] = pr.span_ms[i];
+        number_or_null(st["first_ms"], pr.first_ms[i] >= 0, pr.first_ms[i]);
+      }
+    } else {
+      o["watch"] = nullptr;
+    }
     } else {
       link["probe"] = nullptr;
     }
@@ -1276,6 +1291,13 @@ void probe_link() {
       return;
     }
     *f.to = static_cast<uint16_t>(v);
+  }
+  if (server.hasArg("watch")) {
+    if (!arg_int("watch", 0, 1, v)) {
+      reply_json(400, false, nullptr, "watch 0 or 1, please");
+      return;
+    }
+    p.watch = v == 1;
   }
   if (server.hasArg("retries")) {
     if (!arg_int("retries", 0, 7, v)) {

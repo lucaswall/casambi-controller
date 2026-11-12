@@ -713,6 +713,16 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
        "maximum": 30000
       },
       "description": "How long to keep the link before hanging up; 3000 by default"
+     },
+     {
+      "name": "watch",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [0, 1]
+      },
+      "description": "1: listen 5 s for the target's advertisements, send the request with no redials, count them until it links or fails, then 5 s more (link.probe.watch). A peer that received the request stops advertising that address for about six intervals; one that did not keeps advertising. Use a long interval (3200) to make the pause plain"
      }
     ],
     "responses": {

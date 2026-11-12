@@ -308,7 +308,11 @@ class ScanCallbacks : public NimBLEScanCallbacks {
   }
 };
 
+std::atomic<int> g_connect_fail{0};  // an asynchronous dial's failure, from onConnectFail
+
 class ClientCallbacks : public NimBLEClientCallbacks {
+  void onConnectFail(NimBLEClient *, int reason) override { g_connect_fail = reason ? reason : -1; }
+
   void onDisconnect(NimBLEClient *, int reason) override {
     g_disconnect_reason = reason;
     g_link_lost = true;
@@ -403,8 +407,29 @@ void note_answerer(const ble_gap_disc_desc &d, bool answer) {
   read_fields(d.data, d.length_data, *slot);
 }
 
+// A watching probe's count of its target's advertisements, by stretch (before, during, after).
+struct Watch {
+  uint8_t addr[6];
+  uint8_t stretch;  // 0 none, 1-3
+  uint32_t at;
+  uint16_t heard[3];
+  int32_t first_ms[3];
+};
+Watch g_watch;  // under g_stats_lock
+std::atomic<bool> g_watching{false};
+
+void note_watch(const ble_gap_disc_desc &d) {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  if (!g_watch.stretch || memcmp(g_watch.addr, d.addr.val, 6) != 0) return;
+  const uint8_t i = g_watch.stretch - 1;
+  if (g_watch.heard[i] < 0xFFFF) g_watch.heard[i]++;
+  if (g_watch.first_ms[i] < 0) g_watch.first_ms[i] = static_cast<int32_t>(millis() - g_watch.at);
+}
+
 int on_gap(ble_gap_event *event, void *) {
-  if (event->type != BLE_GAP_EVENT_DISC || !g_survey_asks) return 0;
+  if (event->type != BLE_GAP_EVENT_DISC) return 0;
+  if (g_watching) note_watch(event->disc);
+  if (!g_survey_asks) return 0;
   const bool answer = event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP;
   std::lock_guard<std::mutex> hold(g_stats_lock);
   for (AdvSlot &a : g_adv) {
@@ -1755,6 +1780,87 @@ void save_last() {
   logline("mesh", "kept %s for later boots", what);
 }
 
+uint32_t set_stretch(uint8_t stretch) {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_watch.stretch = stretch;
+  g_watch.at = millis();
+  return g_watch.at;
+}
+
+constexpr uint32_t kWatchSideMs = 5000;
+
+// Listens for ms, or while the client stays connected when linked is given, up to ms.
+uint32_t listen(uint32_t ms, bool while_connected) {
+  const uint32_t at = millis();
+  while (!elapsed(millis(), at, ms) && !g_pause && (!while_connected || g_client->isConnected())) {
+    beat();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  return millis() - at;
+}
+
+void run_watch(const Probe &p, const NimBLEAddress &target, ProbeResult &r) {
+  NimBLEScan *s = NimBLEDevice::getScan();
+  s->setInterval(kScanIntervalMs);
+  s->setWindow(kScanIntervalMs - 10);
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_watch = Watch{};
+    memcpy(g_watch.addr, p.addr, 6);
+    for (int32_t &f : g_watch.first_ms) f = -1;
+  }
+  g_watching = true;
+  // Before: how often it advertises.
+  set_stretch(1);
+  if (s->start(kWatchSideMs + 1000, false, true)) {
+    r.span_ms[0] = listen(kWatchSideMs, false);
+  }
+  release_scan();
+  set_stretch(0);
+  // The request, then everything until it links or fails.
+  g_client->setConnectRetries(0);
+  g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
+  g_connect_fail = 0;  // NimBLE never clears its last error, and an asynchronous failure does not set it
+  const uint32_t start = millis();
+  if (g_client->connect(target, true, true, false)) {
+    while (!g_client->isConnected() && !elapsed(millis(), start, kConnectTimeoutMs + 1000) && !g_pause &&
+           g_connect_fail == 0) {
+      beat();
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+  } else {
+    g_connect_fail = g_client->getLastError();
+  }
+  r.requested = g_client->isConnected();
+  r.request_ms = millis() - start;
+  if (r.requested) {
+    set_stretch(2);
+    const uint32_t six = 7u * p.interval_max * 125 / 100 + 2000;  // six intervals and a margin
+    const bool scanning = s->start(six + kWatchSideMs + 2000, false, true);
+    r.window_ms = r.span_ms[1] = listen(six, true);
+    r.connected = r.held = g_client->isConnected();
+    if (r.connected) {
+      const NimBLEConnInfo info = g_client->getConnInfo();
+      r.interval = info.getConnInterval();
+      r.latency = info.getConnLatency();
+      r.timeout = info.getConnTimeout();
+    } else {
+      r.error = g_connect_fail > 0 ? g_connect_fail.load() : g_disconnect_reason.load();
+    }
+    set_stretch(3);
+    if (scanning) r.span_ms[2] = listen(kWatchSideMs, false);
+    release_scan();
+  } else {
+    r.error = g_connect_fail;
+    if (g_client->isConnected() == false) ble_gap_conn_cancel();  // still initiating at the deadline
+  }
+  set_stretch(0);
+  g_watching = false;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  memcpy(r.heard, g_watch.heard, sizeof r.heard);
+  memcpy(r.first_ms, g_watch.first_ms, sizeof r.first_ms);
+}
+
 void run_probe() {
   Probe p;
   uint32_t id;
@@ -1773,16 +1879,40 @@ void run_probe() {
   format_address(p.addr, address);
   g_link_lost = false;
   g_disconnect_reason = 0;
-  g_client->setConnectRetries(p.retries);
-  g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
-  const uint32_t start = millis();
-  const bool connected = g_client->connect(target, true, false, false);
-  const uint32_t ms = millis() - start;
   ProbeResult r{};
   r.id = id;
   r.done = true;
   r.asked = p;
   memcpy(r.address, address, sizeof address);
+  if (p.watch) {
+    run_watch(p, target, r);
+    hang_up();
+    g_client->setConnectRetries(kConnectRetries);
+    {
+      std::lock_guard<std::mutex> hold(g_stats_lock);
+      g_probe = r;
+    }
+    g_probe_waiting = false;
+    char during[24] = "none";
+    if (r.first_ms[1] >= 0) snprintf(during, sizeof during, "first at %d ms", (int)r.first_ms[1]);
+    if (!r.requested) {
+      logline("mesh", "probe %u watch: %s: %u adverts in %u ms before; no request went out (0x%x): %s", (unsigned)id,
+              address, r.heard[0], (unsigned)r.span_ms[0], r.error, error_name(r.error));
+    } else {
+      logline("mesh",
+              "probe %u watch: %s interval %u: %u adverts in %u ms before; request after %u ms; %s after %u ms with %u "
+              "adverts (%s); %u adverts in %u ms after (first at %d ms)",
+              (unsigned)id, address, p.interval_max, r.heard[0], (unsigned)r.span_ms[0], (unsigned)r.request_ms,
+              r.connected ? "linked" : "no link", (unsigned)r.window_ms, r.heard[1], during, r.heard[2],
+              (unsigned)r.span_ms[2], (int)r.first_ms[2]);
+    }
+    return;
+  }
+  g_client->setConnectRetries(p.retries);
+  g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
+  const uint32_t start = millis();
+  const bool connected = g_client->connect(target, true, false, false);
+  const uint32_t ms = millis() - start;
   r.connected = connected;
   r.ms = ms;
   if (connected) {

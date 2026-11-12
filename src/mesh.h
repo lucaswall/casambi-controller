@@ -115,6 +115,10 @@ struct Probe {
   uint16_t scan_interval, scan_window;
   uint8_t retries;  // NimBLE's own redials after a 0x3e, 0-7
   uint16_t hold_ms;  // how long to keep the link before hanging up
+  // Listen for the target's advertisements for 5 s, send the request with no redials, keep listening
+  // until it links or fails, then 5 s more. A peer that received the request stops advertising that
+  // address until about six intervals have passed; one that did not keeps advertising.
+  bool watch;
 };
 
 struct ProbeResult {
@@ -128,6 +132,14 @@ struct ProbeResult {
   int error;  // NimBLE's last error when it did not connect, else the disconnect reason if it dropped
   uint32_t ms;  // the connect call
   uint16_t interval, latency, timeout;  // what the link settled on, in Bluetooth units
+  // With watch: the target's advertisements heard before, during and after the request, and when
+  // the first of each came (ms from the start of that stretch, -1 none).
+  bool requested;        // the request went out (the advertisement was found)
+  uint32_t request_ms;   // from the dial to the request
+  uint32_t window_ms;    // from the request to the link or its failure
+  uint16_t heard[3];
+  int32_t first_ms[3];
+  uint32_t span_ms[3];
 };
 
 // A device outside the network that answered a scan request in the last active survey: something
