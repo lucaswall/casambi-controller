@@ -141,6 +141,14 @@ LinkPolicy g_policy;
 bool g_reply_written = false;
 bool g_never_linked = false;  // this attempt's connection request went out and no link formed
 void save_last();
+// A probe's dials only (radio.coex_ble): held on, it starved Wi-Fi off the network.
+void prefer_ble(bool on) {
+  if (on) {
+    esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
+  } else {
+    esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
+  }
+}
 const char *g_kex_why = "";  // what a flip of the key-exchange form names, after a failed step
 char g_why[160];             // what ended the attempt, for a cool-down's log line
 int16_t g_via_unit = kNoUnit;
@@ -2187,14 +2195,6 @@ Probe probe_defaults() {
 }
 
 Radio radio() { return g_radio; }
-
-void prefer_ble(bool on) {
-  if (on) {
-    esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
-  } else {
-    esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
-  }
-}
 
 int8_t level_dbm(esp_ble_power_type_t type) {
   const esp_power_level_t l = esp_ble_tx_power_get(type);
