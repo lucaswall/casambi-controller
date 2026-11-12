@@ -9,11 +9,12 @@
 #include <cstdint>
 
 #include "casambi_model.h"
+#include "casambi_protocol.h"
 #include "command_queue.h"
 
 namespace casambi::mesh {
 
-enum class Phase : uint8_t { Idle, Scanning, Connecting, Handshake, Ready, Backoff, Paused };
+enum class Phase : uint8_t { Idle, Scanning, Connecting, Handshake, Settling, Ready, Backoff, Paused };
 
 const char *phase_name(Phase p);
 
@@ -31,10 +32,18 @@ struct Stats {
   uint32_t failures;        // attempts that never reached ready
   int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
   int32_t link_rssi;        // the live connection, 0 while down
+  int32_t settled_rssi;     // the link's after the last state burst, 0 unmeasured: the placement figure
+  uint32_t rolls;           // links the RSSI gate hung up before ready
   int32_t gateway_unit = -1;  // the unit serving the session, from the handshake; -1 unknown
   int16_t auth_bytes = -1;    // the authentication answer's length, -1 until one is read
   int16_t auth_code = -1;     // its first byte, -1 until one is read
   int16_t auth_role = -1;     // its second byte after 05, read as the key's role; -1 unknown
+  KexForm kex_form;           // what the next or current key exchange sends
+  bool kex_locked;            // a session in that form lasted: kept for the boot
+  int16_t burst_units = -1;   // units the last state burst reported; -1 before one ended
+  uint8_t burst_online;
+  int32_t burst_first_ms = -1;  // its first report, from the authentication; -1 none
+  uint32_t burst_ms;          // when its last unit first reported, from the authentication
   uint32_t session_ms;      // how long the current session has been ready, 0 while down
   uint32_t valid_rx_age_ms;  // since the last packet that passed its MAC, 0 while down
   uint32_t longest_session_ms;
@@ -49,7 +58,7 @@ struct Stats {
   bool surveying;              // a survey scan is running inside the session
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
-  char last_failure[112];  // the longest, a drop during discovery with its reason, is 107
+  char last_failure[160];  // the longest, a drop with its reason and the key-exchange form, is 130
   char last_disconnect[112];
 };
 
@@ -72,10 +81,13 @@ bool submit(const Command &c);  // from any task; held while the link is down. F
 void reconnect();               // drop the session and start over
 void survey();                  // listen for every advertiser: in a session, or on the next attempt
 void pause();                   // stop using the radio for good: OTA is about to reboot
+// The stored key was refused twice in a row: the cloud may have new keys. Clears what it returns.
+bool take_refresh_request();
 
 Stats stats();
 uint8_t advertisers(Advertiser *out, uint8_t cap);
 bool ready();
+bool settling();  // authenticated, reading the state burst: Home Assistant's hold counts it as up
 uint32_t heartbeat_age_ms();  // since the task last went round its loop
 uint32_t stack_free();        // the task's least free stack so far, in bytes; 0 before begin
 void loop_beat();             // from the main loop, every pass: the task restarts the board if it stops

@@ -61,13 +61,14 @@ void test_stale_commands_are_dropped() {
   TEST_ASSERT_EQUAL_UINT32(1, q.dropped());
 }
 
-// The settle after a reconnect and the commands ahead of it must not eat into a held command's 15 s.
+// The mesh passes the authentication answer as `back`: the wait for the state burst (up to 4 s)
+// and the commands ahead of it must not eat into a held command's 15 s.
 void test_a_held_command_is_judged_when_the_link_came_back() {
   PendingCommands q;
   q.push(light(1, -1, true, 1000));
   Command c{};
   const uint32_t back = 1000 + 14000;
-  TEST_ASSERT_TRUE(q.pop(back + 3000, back, c));
+  TEST_ASSERT_TRUE(q.pop(back + 4500, back, c));
   TEST_ASSERT_EQUAL_UINT8(1, c.id);
 
   q.push(light(2, -1, true, 1000));

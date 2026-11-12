@@ -73,13 +73,23 @@ inline bool parse_device_pubkey(const uint8_t *data, size_t len, uint8_t x_be[32
   return true;
 }
 
-constexpr size_t kKeyExchangeLen = 66;
+// App: what the official Android app 3.21.0 sends a network (rankjie fork's decompilation),
+// accepted by a real network; what 0D means is unknown. Library: casambi-bt's. Which one a
+// connection sends is connect_policy.h's choice.
+enum class KexForm : uint8_t { App, Library };
 
-inline void key_exchange_response(const uint8_t x_be[32], const uint8_t y_be[32], uint8_t out[kKeyExchangeLen]) {
+constexpr size_t kKeyExchangeMax = 67;
+
+// 02, our key with its coordinates little-endian, [0D,] 01. Returns the length.
+inline size_t key_exchange_response(const uint8_t x_be[32], const uint8_t y_be[32], KexForm form,
+                                    uint8_t out[kKeyExchangeMax]) {
   out[0] = 0x02;
   reverse32(x_be, out + 1);
   reverse32(y_be, out + 33);
-  out[65] = 0x01;
+  size_t n = 65;
+  if (form == KexForm::App) out[n++] = 0x0D;
+  out[n++] = 0x01;
+  return n;
 }
 
 inline bool is_key_exchange_ack(const uint8_t *data, size_t len) { return len == 1 && data[0] == 0x03; }

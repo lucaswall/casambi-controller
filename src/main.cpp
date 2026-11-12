@@ -52,6 +52,10 @@ static bool address_ok = false;
 static char cloud_text[176] = "not fetched yet";
 static CloudSchedule schedule;
 static bool cloud_asked = false;
+// A refused key asks the cloud at most this often: each fetch holds this loop for up to 90 s.
+static constexpr uint32_t kAutoRefreshMs = 60UL * 60 * 1000;
+static bool refresh_taken = false;
+static uint32_t refresh_taken_at = 0;
 
 static bool p256_ok = false;
 static bool image_kept = false;
@@ -169,6 +173,16 @@ static void check_cloud() {
   ha_mqtt::announce_again();
 }
 
+// Casambi revokes keys on any password or role change, and the cloud then has the new ones. The
+// request waits in the mesh task until its hour is up rather than being dropped.
+static void refresh_on_refusal() {
+  if (refresh_taken && !elapsed(millis(), refresh_taken_at, kAutoRefreshMs)) return;
+  if (!mesh::take_refresh_request()) return;
+  refresh_taken = true;
+  refresh_taken_at = millis();
+  cloud_asked = true;
+}
+
 // The core accepts every OTA image before setup() unless told to wait. Waiting, the bootloader
 // goes back to the previous image if this one restarts before it is kept.
 extern "C" bool verifyRollbackLater() { return true; }
@@ -244,6 +258,7 @@ void loop() {
   net::loop();  // before web: OTA starts mDNS, which the web server then advertises on
   web::loop();
   ha_mqtt::loop();
+  refresh_on_refusal();
   check_cloud();
   keep_image();
   led();

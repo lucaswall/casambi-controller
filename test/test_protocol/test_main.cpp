@@ -1,5 +1,6 @@
 // Framing against casambi-bt 0.4.0b5: the expected bytes come from its OperationsContextEvolution,
-// its key-exchange packing and its _parseUnitStates, run on the same inputs.
+// its key-exchange packing and its _parseUnitStates, run on the same inputs; the app's key-exchange
+// form from the rankjie fork's packing (_client.py, struct ">B32s32sBB").
 
 #include <unity.h>
 
@@ -74,13 +75,19 @@ void test_device_pubkey_and_our_response() {
   note[0] = 0x03;
   TEST_ASSERT_FALSE(parse_device_pubkey(note, sizeof note, x, y));
 
-  uint8_t ox[32], oy[32], out[kKeyExchangeLen];
+  uint8_t ox[32], oy[32], out[kKeyExchangeMax];
   unhex("d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf3", ox);
   unhex("50185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285", oy);
-  key_exchange_response(ox, oy, out);
+  size_t n = key_exchange_response(ox, oy, KexForm::Library, out);
+  TEST_ASSERT_EQUAL_UINT(66, n);
   assert_hex("02f39c58483add05d5eaba04735760165f469ea757ff5218081b3daa7c97935ad6"
              "8512c9e9fc33c5c307d55bf05567dbfd73e45775133aea2162df7253895e185001",
-             out, sizeof out);
+             out, n);
+  n = key_exchange_response(ox, oy, KexForm::App, out);
+  TEST_ASSERT_EQUAL_UINT(67, n);
+  assert_hex("02f39c58483add05d5eaba04735760165f469ea757ff5218081b3daa7c97935ad6"
+             "8512c9e9fc33c5c307d55bf05567dbfd73e45775133aea2162df7253895e18500d01",
+             out, n);
 }
 
 void test_key_exchange_ack_and_refusal() {

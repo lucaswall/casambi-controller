@@ -109,6 +109,8 @@ $("refresh").onclick=()=>post("/api/refresh");
 $("survey").onclick=()=>post("/api/survey");
 const req=r=>r?" · last "+r.interval_min_ms+"-"+r.interval_max_ms+" ms, latency "+r.latency+", "+r.timeout_ms+" ms timeout":"";
 const hex=v=>v.toString(16).padStart(2,"0");
+const kex=k=>(k.kex_form==="app"?"app form (67 bytes)":"casambi-bt form (66 bytes)")+(k.kex_locked?" · locked":" · until a session lasts");
+const burst=(b,m)=>!b?"-":b.first_ms===null?"no report":"first after "+b.first_ms+" ms · "+b.units+" of "+m+" units ("+b.online+" online) by "+b.ms+" ms";
 const auth=a=>!a?"-":(a.code===5?"authenticated (answer 05"+(a.role!==null?", role "+a.role+", inferred":"")+")":(a.code===null?"empty answer":"answer "+hex(a.code))+": unexpected, continuing")+(a.bytes!==34?" · "+a.bytes+" bytes":"");
 async function status(){
  let why="unreachable";
@@ -117,12 +119,13 @@ async function status(){
   if(!r.ok){why=(await r.text()).trim()||why;throw 0}
   const s=await r.json(),k=s.link,n=s.network,d=s.device,g=s.heard.find(a=>a.network);
   rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["gateway",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
-   ["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34)?"warn":""],
-   ["signal","link "+dbm(k.link_rssi)+" · gateway "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
+   ["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34)?"warn":""],["key exchange",kex(k)],
+   ["signal","link "+dbm(k.link_rssi)+" · settled "+dbm(k.settled_rssi)+" · gateway "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
+   ["state burst",burst(k.burst,n.units)],
    ["session",k.ready?dur(k.session_s)+" · last valid packet "+ago(k.valid_rx_age_s):"-"],["longest session",dur(k.longest_s)],
    ["connection",k.interval_ms?k.interval_ms+" ms interval · "+k.supervision_ms+" ms timeout · mtu "+k.mtu:"-"],
    ["gateway requests",k.param_requests+req(k.param_request)],
-   ["attempts / sessions",k.attempts+" / "+k.sessions+(k.failures?" · "+k.failures+" failed":""),k.failures?"warn":""],["last failure",k.last_failure||"-"],
+   ["attempts / sessions",k.attempts+" / "+k.sessions+(k.failures?" · "+k.failures+" failed":"")+(k.rolls?" · "+k.rolls+" rolled":""),k.failures?"warn":""],["last failure",k.last_failure||"-"],
    ["drops",k.drops+(k.last_reconnect_ms?" · last back in "+(k.last_reconnect_ms/1000).toFixed(1)+" s":""),k.drops?"warn":""],["last disconnect",k.last_disconnect||"-"],
    ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets+" · switch "+k.switch_packets,k.bad_packets?"warn":""],
    ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);

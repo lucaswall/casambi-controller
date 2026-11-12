@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "command_queue.h"
+#include "connect_policy.h"
 #include "http_origin.h"
 #include "log.h"
 #include "log_buffer.h"
@@ -117,8 +118,21 @@ void send_status() {
   } else {
     link["auth"] = nullptr;
   }
+  link["kex_form"] = s.kex_form == KexForm::App ? "app" : "casambi-bt";
+  link["kex_locked"] = s.kex_locked;
+  if (s.burst_units >= 0) {
+    JsonObject b = link["burst"].to<JsonObject>();
+    number_or_null(b["first_ms"], s.burst_first_ms >= 0, s.burst_first_ms);
+    b["units"] = s.burst_units;
+    b["online"] = s.burst_online;
+    b["ms"] = s.burst_ms;
+  } else {
+    link["burst"] = nullptr;
+  }
   number_or_null(link["gateway_rssi"], s.gateway_rssi != 0, s.gateway_rssi);
   number_or_null(link["link_rssi"], s.link_rssi != 0, s.link_rssi);
+  number_or_null(link["settled_rssi"], s.settled_rssi != 0, s.settled_rssi);
+  link["rolls"] = s.rolls;
   link["session_s"] = s.session_ms / 1000;
   link["valid_rx_age_s"] = s.valid_rx_age_ms / 1000;
   link["longest_s"] = s.longest_session_ms / 1000;
@@ -296,6 +310,11 @@ void queued(bool taken) {
     reply(503, "not sent: the controller could not take it; the reason is under Errors\n");
   } else if (mesh::ready()) {
     reply(200, "sent\n");
+  } else if (mesh::settling()) {
+    char text[80];
+    snprintf(text, sizeof text, "the link is back; held until the units have reported, %u s at most\n",
+             static_cast<unsigned>(kSettleMaxMs / 1000));
+    reply(202, text);
   } else {
     char text[80];
     snprintf(text, sizeof text, "the link is down; held for %u s and sent if it is back by then\n",

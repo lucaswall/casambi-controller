@@ -14,6 +14,7 @@
 #include "advert_table.h"
 #include "casambi_crypto.h"
 #include "casambi_protocol.h"
+#include "connect_policy.h"
 #include "ecdh.h"
 #include "log.h"
 #include "timing.h"
@@ -55,12 +56,6 @@ constexpr uint32_t kSwitchLogEveryMs = 1000;
 constexpr size_t kRxMax = 244;  // a notification's payload at an MTU of 247
 constexpr UBaseType_t kRxDepth = 24;
 constexpr UBaseType_t kCmdDepth = kPendingCommands;
-// A session shorter than this counts as a failed attempt: a gateway that accepts the session and
-// then ends it would otherwise be redialled at once, forever, and never rescanned.
-constexpr uint32_t kStableMs = 30000;
-// The gateway reports every unit right after authentication; held commands wait for it.
-constexpr uint32_t kSettleMaxMs = 1000;
-constexpr uint32_t kSettleQuietMs = 150;
 constexpr uint8_t kDesyncAfter = 8;  // packets in a row failing their MAC: the keys no longer match
 constexpr uint32_t kStackBytes = 12288;
 // The main loop restarts the board when this task stops, and this task does the same for the loop.
@@ -91,6 +86,8 @@ std::atomic<bool> g_target_seen{false};
 std::atomic<int> g_disconnect_reason{0};
 std::atomic<uint32_t> g_rx_overflow{0};
 std::atomic<bool> g_ready{false};
+std::atomic<bool> g_settling{false};
+std::atomic<bool> g_refresh{false};
 QueueHandle_t g_rx = nullptr;
 QueueHandle_t g_cmd = nullptr;
 TaskHandle_t g_task = nullptr;
@@ -110,8 +107,19 @@ uint32_t g_in_counter = 0;
 bool g_logged_replay = false;
 uint8_t g_origin = 1;
 PendingCommands g_pending;
+LinkPolicy g_policy;
+bool g_reply_written = false;
+const char *g_kex_why = "";  // what a flip of the key-exchange form names, after a failed step
+bool g_lasting = false;
+uint8_t g_rolls = 0;
 uint8_t g_failures_in_row = 0;
 uint8_t g_bad_in_row = 0;
+uint32_t g_back_at = 0;  // the authentication answer
+uint64_t g_reported = 0;  // bit i: units[i] reported since g_back_at
+int32_t g_first_report_ms = -1;
+uint32_t g_report_at = 0;
+uint32_t g_burst_ms = 0;
+int16_t g_last_burst = -1;
 std::atomic<uint32_t> g_ready_since{0};
 std::atomic<uint32_t> g_last_valid_rx{0};
 uint32_t g_dropped_at = 0;
@@ -165,6 +173,18 @@ const char *error_name(int code) {
   }
 }
 
+const char *form_name(KexForm f) { return f == KexForm::App ? "app form" : "casambi-bt form"; }
+
+const char *form_bytes(KexForm f) {
+  return f == KexForm::App ? "the app's form (67 bytes)" : "casambi-bt's form (66 bytes)";
+}
+
+void note_form() {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_stats.kex_form = g_policy.form();
+  g_stats.kex_locked = g_policy.locked();
+}
+
 // Logged outside g_stats_lock: the scan and connection callbacks on the NimBLE host task wait
 // for it, and a console line takes milliseconds.
 bool fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -172,16 +192,25 @@ bool fail(const char *fmt, ...) {
   char text[sizeof g_stats.last_failure];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(text, sizeof text, fmt, ap);
+  const int n = vsnprintf(text, sizeof text, fmt, ap);
   va_end(ap);
+  // Until a form has lasted, which one a failure followed is the evidence of a unit telling them apart.
+  if (g_reply_written && !g_policy.locked() && n >= 0 && static_cast<size_t>(n) < sizeof text) {
+    snprintf(text + n, sizeof text - n, " (%s)", form_name(g_policy.form()));
+  }
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     memcpy(g_stats.last_failure, text, sizeof text);
     g_stats.failures++;
   }
   logerror("mesh", "attempt failed: %s", text);
-  if (g_failures_in_row < 255) g_failures_in_row++;
   return false;
+}
+
+// A step after our key-exchange reply went out. A dropped link outranks the step's own reason.
+bool fail_after_reply(const char *why, const char *what) {
+  g_kex_why = g_link_lost ? "link dropped" : why;
+  return fail("%s", what);
 }
 
 class ScanCallbacks : public NimBLEScanCallbacks {
@@ -283,6 +312,7 @@ void idle(uint32_t ms) {
 
 void hang_up() {
   g_ready = false;
+  g_settling = false;
   // On a bad link the disconnect can take a whole supervision timeout, the gateway's when it asked
   // for a longer one, and NimBLE refuses the next connect until it lands, even one an earlier call
   // stopped waiting for.
@@ -427,7 +457,7 @@ bool connect() {
   return true;
 }
 
-bool handshake() {
+bool handshake(End &end) {
   set_phase(Phase::Handshake);
   const uint32_t start = millis();
   NimBLEAttValue first;
@@ -456,11 +486,16 @@ bool handshake() {
   }
   if (!ecdh::exchange(px, py, ox, oy, shared)) return fail("ECDH with the gateway's key failed");
   transport_key(shared, g_key);
-  uint8_t answer[kKeyExchangeLen];
-  key_exchange_response(ox, oy, answer);
-  if (!write(answer, sizeof answer)) return fail("writing our public key");
-  if (!wait_rx(rx)) return fail("the gateway did not answer the key exchange");
+  // Not casambi-bt's 66 bytes alone: the official app's 67 first, falling back (connect_policy.h).
+  const KexForm form = g_policy.form();
+  uint8_t answer[kKeyExchangeMax];
+  const size_t len = key_exchange_response(ox, oy, form, answer);
+  // Set before the write: a unit that refuses the bytes may fail the write itself.
+  g_reply_written = true;
+  if (!write(answer, len)) return fail_after_reply("the write failed", "writing our public key");
+  if (!wait_rx(rx)) return fail_after_reply("no answer", "the gateway did not answer the key exchange");
   if (!is_key_exchange_ack(rx.data, rx.len)) {
+    g_kex_why = "refused";
     return fail("the gateway refused the key exchange: type %02x, %u bytes", rx.data[0], rx.len);
   }
 
@@ -469,14 +504,15 @@ bool handshake() {
   auth_packet(g_net->key_id, digest, packet);
   outgoing_nonce(g_info.nonce, 1, nonce);
   encrypt_then_mac(g_key, nonce, packet, sizeof packet, sealed, sizeof sealed);
-  if (!write(sealed, sizeof sealed)) return fail("writing the authentication");
-  if (!wait_rx(rx)) return fail("the gateway did not answer the authentication");
+  if (!write(sealed, sizeof sealed)) return fail_after_reply("the write failed", "writing the authentication");
+  if (!wait_rx(rx)) return fail_after_reply("no answer", "the gateway did not answer the authentication");
+  const uint32_t answered = millis();
   uint8_t body[kRxMax];
   incoming_nonce(g_info.nonce, rx.data, nonce);
   const int n = rx.len < kHeaderLen + kMacLen ? -1 : decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body);
   // The MAC is keyed on the session key alone, so it verifies whatever network key was sent; the
   // body says whether the key was taken. Only 06 fails: casambi-bt reads none of it.
-  if (n < 0) return fail("the authentication answer did not verify");
+  if (n < 0) return fail_after_reply("the answer did not verify", "the authentication answer did not verify");
   int16_t role = -1;
   const AuthAnswer verdict = auth_answer(body, n, role);
   {
@@ -485,9 +521,18 @@ bool handshake() {
     g_stats.auth_code = n >= 1 ? body[0] : -1;
     g_stats.auth_role = role;
   }
+  const bool ask_cloud = g_policy.on_auth(verdict);
   if (verdict == AuthAnswer::Refused) {
-    return fail("the network refused key %u: the stored network may be out of date; fetch it again", g_net->key_id);
+    end = End::Refused;
+    g_kex_why = "refused the key";
+    fail("the network refused key %u: the stored network may be out of date", g_net->key_id);
+    // Taken by the main loop at most hourly; until then the request stays raised and quiet.
+    if (ask_cloud && !g_refresh.exchange(true)) {
+      logline("mesh", "the network refused key %u twice: asking the cloud for the network", g_net->key_id);
+    }
+    return false;
   }
+  if (verdict == AuthAnswer::Accepted) g_refresh = false;
   char code[3] = "--";
   if (n >= 1) snprintf(code, sizeof code, "%02x", body[0]);
   if (verdict == AuthAnswer::Unexpected) {
@@ -498,10 +543,16 @@ bool handshake() {
   g_out_counter = 2;
   g_in_counter = le32(rx.data);
   g_logged_replay = false;
+  g_back_at = answered;
+  g_last_valid_rx = answered;
+  g_bad_in_row = 0;
+  g_reported = 0;
+  g_first_report_ms = -1;
   char byte1[32] = "";
   if (role >= 0) snprintf(byte1, sizeof byte1, ", byte 1 = %d (role, inferred)", role);
-  logline("mesh", "handshake with unit %u in %ums: version byte %02x, authentication answer %s, %d bytes%s",
-          g_info.unit, (unsigned)(millis() - start), first.data()[1], code, n, byte1);
+  logline("mesh",
+          "handshake with unit %u in %ums: version byte %02x, key exchange: %s, authentication answer %s, %d bytes%s",
+          g_info.unit, (unsigned)(answered - start), first.data()[1], form_name(form), code, n, byte1);
   return true;
 }
 
@@ -612,10 +663,17 @@ void handle(const Rx &rx) {
   g_last_valid_rx = millis();
   if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) log_switch_packet(body, n);
   if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;  // config echoes
+  const uint32_t now = millis();
+  if (g_first_report_ms < 0) g_first_report_ms = static_cast<int32_t>(now - g_back_at);
+  g_report_at = now;
   std::lock_guard<std::mutex> hold(g_model);
-  const bool whole = parse_unit_states(body + 1, static_cast<size_t>(n - 1), [](const UnitReport &r) {
+  const bool whole = parse_unit_states(body + 1, static_cast<size_t>(n - 1), [now](const UnitReport &r) {
     const int i = g_net->unit_index(r.id);
     if (i < 0) return;
+    if (!(g_reported >> i & 1)) {
+      g_reported |= uint64_t{1} << i;
+      g_burst_ms = now - g_back_at;
+    }
     Unit &u = g_net->units[i];
     uint8_t raw[kMaxState] = {0};
     memcpy(raw, r.state, r.state_len < kMaxState ? r.state_len : kMaxState);
@@ -650,45 +708,156 @@ void log_side_counters() {
   }
 }
 
-// Asked: pause or reconnect. WriteFailed is this controller hanging up a live link: not a drop.
-enum class End : uint8_t { Asked, Dropped, Desynchronised, WriteFailed };
+bool all_reported() {
+  const uint8_t n = g_net->nunits;
+  const uint64_t all = n >= 64 ? ~uint64_t{0} : (uint64_t{1} << n) - 1;
+  return (g_reported & all) == all;
+}
+
+// One line per session: what the burst after authentication carried, against the session before.
+void log_burst() {
+  uint8_t units = 0, online = 0;
+  char missing[72] = "";
+  size_t used = 0;
+  bool cut = false;
+  {
+    std::lock_guard<std::mutex> hold(g_model);
+    for (uint8_t i = 0; i < g_net->nunits; i++) {
+      if (g_reported >> i & 1) {
+        units++;
+        if (g_net->units[i].online) online++;
+      } else if (used < 60) {
+        used += snprintf(missing + used, sizeof missing - used, "%s%u", used ? ", " : "", g_net->units[i].device_id);
+      } else {
+        cut = true;
+      }
+    }
+  }
+  if (cut) snprintf(missing + used, sizeof missing - used, ", ...");
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.burst_units = units;
+    g_stats.burst_online = online;
+    g_stats.burst_first_ms = g_first_report_ms;
+    g_stats.burst_ms = g_burst_ms;
+  }
+  const int16_t last = g_last_burst;
+  g_last_burst = units;
+  if (g_first_report_ms < 0) {
+    logline("mesh", "no state report within %ums of authentication", (unsigned)(millis() - g_back_at));
+    return;
+  }
+  char gone[96] = "", before[32] = "";
+  if (used) snprintf(gone, sizeof gone, "; not reported: %s", missing);
+  if (last >= 0) snprintf(before, sizeof before, "; previous session %d", last);
+  logline("mesh", "state burst: first report %d ms after authentication, %u of %u units reported (%u online) by %u ms%s%s",
+          (int)g_first_report_ms, units, g_net->nunits, online, (unsigned)g_burst_ms, gone, before);
+}
+
+// casambi-bt is ready at the authentication answer, and a held command built on a unit's state
+// would then build on the state before the outage. The settle bounds and why: connect_policy.h.
+bool settle(End &end) {
+  set_phase(Phase::Settling);
+  g_settling = true;
+  Rx rx;
+  for (;;) {
+    beat();
+    absorb_commands();
+    if (g_link_lost) {
+      end = End::Dropped;
+      const int reason = g_disconnect_reason;
+      return fail("the link dropped while reading the state burst (0x%x): %s", reason, error_name(reason));
+    }
+    if (g_pause || g_reconnect) {
+      end = End::Asked;
+      return false;
+    }
+    if (g_bad_in_row >= kDesyncAfter) {
+      end = End::Desynchronised;
+      return fail("session desynchronised while reading the state burst: %u bad MACs in a row", (unsigned)kDesyncAfter);
+    }
+    const uint32_t now = millis();
+    const bool roll = may_roll(g_rolls, g_pending.count() != 0, g_was_dropped, now - g_dropped_at);
+    if (settle_done(now - g_back_at, roll ? kSettleMinMs : 0, all_reported(), g_first_report_ms >= 0,
+                    now - g_report_at)) {
+      break;
+    }
+    if (xQueueReceive(g_rx, &rx, pdMS_TO_TICKS(20)) == pdTRUE) handle(rx);
+  }
+  log_burst();
+  return true;
+}
+
+// The network address lands on whichever unit answers first; a weak draw is dialled again
+// (akumap/esp32-casambi, connect_policy.h).
+bool gate(End &end) {
+  const int rssi = g_client->getRssi();
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.settled_rssi = rssi;
+  }
+  const bool held = g_pending.count() != 0;
+  const uint32_t since_drop = millis() - g_dropped_at;
+  if (should_roll(rssi, g_rolls, held, g_was_dropped, since_drop)) {
+    g_rolls++;
+    {
+      std::lock_guard<std::mutex> hold(g_stats_lock);
+      g_stats.rolls++;
+    }
+    logline("mesh", "link %d dBm through unit %u after %us: below %d dBm, roll %u of %u", rssi, g_info.unit,
+            (unsigned)((millis() - g_back_at) / 1000), kGateDbm, g_rolls, kMaxRolls);
+    end = End::Rolled;
+    return false;
+  }
+  if (rssi == 0 || rssi >= kGateDbm) return true;
+  if (held) {
+    logline("mesh", "accepted unit %u at %d dBm: commands waiting", g_info.unit, rssi);
+  } else if (g_rolls < kMaxRolls) {
+    logline("mesh", "accepted unit %u at %d dBm: %us since the drop", g_info.unit, rssi, (unsigned)(since_drop / 1000));
+  } else {
+    logline("mesh", "accepted unit %u at %d dBm after %u rolls", g_info.unit, rssi, g_rolls);
+  }
+  return true;
+}
 
 End serve() {
   set_phase(Phase::Ready);
-  g_ready_since = millis();
-  g_last_valid_rx = g_ready_since.load();  // the authentication answer
-  g_bad_in_row = 0;
-  const int rssi = g_client->getRssi();
+  const uint32_t now = millis();
+  g_ready_since = now;
+  g_last_rssi = now;  // the gate has just read it
   Stats s;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.sessions++;
     // Before ready: the bridge state Home Assistant gets on the link's up edge carries it.
-    g_stats.link_rssi = rssi;
-    if (g_was_dropped) g_stats.last_reconnect_ms = millis() - g_dropped_at;
+    g_stats.link_rssi = g_stats.settled_rssi;
+    if (g_was_dropped) g_stats.last_reconnect_ms = now - g_dropped_at;
     s = g_stats;
   }
   g_ready = true;
-  logline("mesh", "ready: interval %ums, timeout %ums, mtu %u%s", (unsigned)(s.interval_us / 1000),
-          (unsigned)s.supervision_ms, s.mtu, g_was_dropped ? ", after a drop" : "");
-  if (g_was_dropped) logline("mesh", "back %ums after the drop", (unsigned)s.last_reconnect_ms);
+  g_settling = false;
+  char back[40] = "";
+  if (g_was_dropped) snprintf(back, sizeof back, ", back %ums after the drop", (unsigned)s.last_reconnect_ms);
+  logline("mesh", "ready: interval %ums, timeout %ums, mtu %u, rolls %u%s", (unsigned)(s.interval_us / 1000),
+          (unsigned)s.supervision_ms, s.mtu, g_rolls, back);
   g_was_dropped = false;
-  // A held channel command builds on its unit's state, so that report goes first.
+  g_rolls = 0;
   Rx rx;
-  const uint32_t settle = millis();
-  while (!g_link_lost && !elapsed(millis(), settle, kSettleMaxMs) &&
-         xQueueReceive(g_rx, &rx, pdMS_TO_TICKS(kSettleQuietMs)) == pdTRUE) {
-    beat();
-    handle(rx);
-  }
-  g_last_rssi = 0;
   for (;;) {
     beat();
     log_side_counters();
     if (g_link_lost) return End::Dropped;
     if (g_pause || g_reconnect) return End::Asked;
     if (g_bad_in_row >= kDesyncAfter) return End::Desynchronised;
-    if (g_failures_in_row && elapsed(millis(), g_ready_since, kStableMs)) g_failures_in_row = 0;
+    if (!g_lasting && elapsed(millis(), g_ready_since, kStableMs)) {
+      g_lasting = true;
+      g_failures_in_row = 0;
+      if (!g_policy.locked()) {
+        g_policy.on_lasting();
+        note_form();
+        logline("mesh", "key exchange locked to %s after a lasting session", form_bytes(g_policy.form()));
+      }
+    }
     if (g_survey.exchange(false) && !g_surveying) start_survey();
     if (g_surveying && !NimBLEDevice::getScan()->isScanning()) end_survey();
     absorb_commands();
@@ -699,7 +868,7 @@ End serve() {
       while (xQueueReceive(g_rx, &rx, 0) == pdTRUE) handle(rx);
     }
     Command c;
-    if (!g_link_lost && g_pending.pop(millis(), g_ready_since, c) && !execute(c)) {
+    if (!g_link_lost && g_pending.pop(millis(), g_back_at, c) && !execute(c)) {
       g_pending.requeue(c);
       return g_link_lost ? End::Dropped : End::WriteFailed;
     }
@@ -729,7 +898,7 @@ void ended(End end) {
   }
   char text[sizeof g_stats.last_disconnect] = "";
   switch (end) {
-    case End::Asked:
+    default:  // Asked: serve() ends no other way
       break;
     case End::Dropped:
       snprintf(text, sizeof text, "%s (0x%x) after %us", error_name(reason), reason, secs);
@@ -752,6 +921,19 @@ void ended(End end) {
   logerror("mesh", "session ended: %s", text);
 }
 
+void flipped(End end, uint32_t since_auth) {
+  char ended_after[32];
+  const char *why = g_kex_why;
+  if (end == End::Dropped || end == End::Desynchronised || end == End::WriteFailed) {
+    snprintf(ended_after, sizeof ended_after, "session ended after %us", (unsigned)(since_auth / 1000));
+    why = ended_after;
+  }
+  const KexForm next = g_policy.form();
+  note_form();
+  logline("mesh", "the key exchange in %s did not lead to a lasting session: %s; the next attempt sends %s",
+          form_bytes(next == KexForm::App ? KexForm::Library : KexForm::App), why, form_bytes(next));
+}
+
 void task(void *) {
   for (;;) {
     beat();
@@ -770,15 +952,19 @@ void task(void *) {
     // The first scan after boot runs in full, and so does one the page asks for.
     const bool asked = g_survey.exchange(false);
     const bool rescan = asked || !have_target || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0);
-    bool backoff = true;
-    if ((!rescan || scan(asked || !g_scanned)) && connect() && handshake()) {
-      const End end = serve();
+    g_reply_written = false;
+    g_lasting = false;
+    End end = End::Failed;
+    if ((!rescan || scan(asked || !g_scanned)) && connect() && handshake(end) && settle(end) && gate(end)) {
+      end = serve();
       if (g_surveying) end_survey();
       ended(end);
-      backoff = end != End::Asked && !elapsed(millis(), g_ready_since, kStableMs);
-      if (backoff && g_failures_in_row < 255) g_failures_in_row++;
     }
+    const uint32_t since_auth = millis() - g_back_at;
     hang_up();
+    if (g_policy.after_attempt({g_reply_written, end})) flipped(end, since_auth);
+    const bool backoff = backs_off(end, g_lasting);
+    if (backoff && g_failures_in_row < 255) g_failures_in_row++;
     if (!backoff || g_pause) continue;
     set_phase(Phase::Backoff);
     const size_t steps = sizeof kBackoffMs / sizeof kBackoffMs[0];
@@ -794,6 +980,7 @@ const char *phase_name(Phase p) {
     case Phase::Scanning: return "scanning";
     case Phase::Connecting: return "connecting";
     case Phase::Handshake: return "handshake";
+    case Phase::Settling: return "reading the state burst";
     case Phase::Ready: return "ready";
     case Phase::Backoff: return "waiting to retry";
     case Phase::Paused: return "paused";
@@ -841,6 +1028,8 @@ void survey() { g_survey = true; }
 
 void pause() { g_pause = true; }
 
+bool take_refresh_request() { return g_refresh.exchange(false); }
+
 Stats stats() {
   Stats s;
   {
@@ -883,6 +1072,8 @@ uint8_t advertisers(Advertiser *out, uint8_t cap) {
 }
 
 bool ready() { return g_ready; }
+
+bool settling() { return g_settling; }
 
 uint32_t heartbeat_age_ms() {
   const uint32_t last = g_heartbeat;  // before millis(): a beat landing between them wraps the age

@@ -18,12 +18,13 @@ wire their LED to another pin show nothing; the page and the log are unaffected.
 **Among the lights, not where the network cable is.** The point of this board is a short radio
 path: Casambi units are low-power, and every wall between the controller and the unit it connects
 through costs link margin. The page's "Heard on the radio" lists every unit the board hears, how
-strongly, how long ago and whether it accepts connections; the gateway (the unit serving the
-session) should read better than -80 dBm. The first scan after boot listens for its full six
-seconds to fill the list. After that the board scans only to reconnect, so the list ages; press
-**Listen** to hear everything again. During a session that is a ten-second scan at a tenth of the
-radio's time beside the live link; the unit holding the session is not heard then, and the link
-figure in the Mesh link card's signal row is the number to read.
+strongly, how long ago and whether it accepts connections. The figure to place the board by is
+the **settled** link RSSI in the Mesh link card's signal row: the session's own signal, read once
+the units have reported after authentication, which should be better than -80 dBm. The first
+scan after boot listens for its full six seconds to fill the list. After that the board scans
+only to reconnect, so the list ages; press **Listen** to hear everything again. During a session
+that is a ten-second scan at a tenth of the radio's time beside the live link; the unit holding
+the session is not heard then, and the link figures in the Mesh link card are the ones to read.
 
 The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signal where it sits
 matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh
@@ -41,6 +42,7 @@ a radio TX power option, its highest setting is the one for a marginal link.
 | Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
 | Gateway parameter requests | accepted, keeping 4 s at least | the gateway's interval and latency, and the longer timeout of the two; the page counts them and shows the last |
 | ATT MTU | 247 | whole unit-state packets in one notification |
+| RSSI gate | -85 dBm, read after the state burst, 2 s after authentication at the earliest | the network address lands on whichever unit answers first, so a weaker link is hung up and dialled again, at most twice, keeping the last draw. Never while commands are held, and only within 8 s of a drop, so a reconnect stays inside Home Assistant's 15 s hold (akumap/esp32-casambi, on ESP32 hardware) |
 
 The interval and timeout on the page are read back from the link every 10 s, and the log notes
 each change.
@@ -51,7 +53,15 @@ ends a session itself when 8 packets in a row fail their MAC ("session desynchro
 a drop) or when a write fails on a live link (not a drop), and logs that reason instead.
 
 A session that ends within 30 s of becoming ready counts as a failed attempt: the next one backs
-off, and every third failure scans first. After a longer session the board reconnects at once.
+off, and every third failure scans first. After a longer session the board reconnects at once,
+and so it does after a roll of the RSSI gate, which is neither a failure nor a drop.
+
+A session is ready once the units have reported their states after authentication: up to 4 s,
+usually under one, and 2 s at least while the gate may still roll. The reconnect time on the page
+includes it. Commands held across the outage are judged at the authentication, so the wait does
+not age them, and Home Assistant's availability counts it as up. The log says, per session, how
+many units reported and which did not; each roll, and each weak link kept, is logged with its
+RSSI; the ready line counts the rolls and, after a drop, the time since it.
 
 ## Updates and recovery
 

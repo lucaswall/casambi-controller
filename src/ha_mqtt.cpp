@@ -247,8 +247,8 @@ void begin(const char *host, uint16_t port, const char *user, const char *passwo
 
 void loop() {
   // Every pass, MQTT up or not: a drop during an outage is held from when it happened, not from
-  // the reconnect.
-  g_held = g_hold.online(mesh::ready(), millis());
+  // the reconnect. Reading the state burst counts as up, or the wait for it would eat the hold.
+  g_held = g_hold.online(mesh::ready() || mesh::settling(), millis());
   if (g_host[0] == '\0' || !net::connected()) return;
 
   if (!g_client.connected()) {
