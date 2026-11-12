@@ -77,7 +77,7 @@ pass `boot=`: without it, a reboot that logged more lines than your `since` goes
 
 | Section | Contents |
 |---------|----------|
-| `device` | Build, ELF SHA prefix, IDF and core versions, chip, uptime, reset reason, `restart_cause`, `boots`, `boot_id`, the P-256 self-test, `clock` (NTP, UTC), `memory` (heap, largest block, task stacks), `ota` (running and other slot, their state and build), `filesystem`, `wifi`, `mqtt`, `crash` |
+| `device` | Build, ELF SHA prefix, IDF and core versions, chip, uptime, reset reason, `restart_cause`, `boots`, `boot_id`, the P-256 self-test, `clock` (NTP, UTC), `memory` (heap, largest block, task stacks), `ota` (running and other slot, their state and ELF SHA prefix), `filesystem`, `wifi`, `mqtt`, `crash` |
 | `settings` | `link`: what this build asks of the link (interval, supervision, TX power, timeouts); `policy`: settle, RSSI gate and node constants; `commands`: hold, confirmation and journal sizes; `log`: ring sizes |
 | `status`, `network` | As their endpoints |
 | `units`, `commands` | The arrays `/api/units` and `/api/commands` carry |

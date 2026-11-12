@@ -801,11 +801,17 @@ void partition_json(JsonObject o, const esp_partition_t *p) {
   } else {
     o["state"] = nullptr;
   }
+  // Arduino links the core's prebuilt app description: its project, version and date name the
+  // library build, not this firmware. The ELF hash is the image's own, as device.elf_sha256 has it.
   esp_app_desc_t desc;
   if (esp_ota_get_partition_description(p, &desc) == ESP_OK) {
-    o["project"] = desc.project_name;
-    o["version"] = desc.version;
-    o["built"] = String(desc.date) + " " + desc.time;
+    static_assert(APP_ELF_SHA256_SZ <= 2 * 16, "the prefix fits the hex of 16 bytes");
+    char elf[2 * 16 + 1];
+    for (size_t i = 0; i < 16; i++) snprintf(elf + 2 * i, 3, "%02x", desc.app_elf_sha256[i]);
+    elf[APP_ELF_SHA256_SZ - 1] = '\0';  // as long as esp_app_get_elf_sha256's
+    o["elf_sha256"] = elf;
+  } else {
+    o["elf_sha256"] = nullptr;
   }
 }
 
@@ -848,8 +854,6 @@ __attribute__((noinline)) void crash_json(JsonObject o) {
 __attribute__((noinline)) void build_device(JsonObject dev) {
   const BootFacts facts = g_hooks.facts();
   dev["build"] = g_build;
-  const esp_app_desc_t *app = esp_app_get_description();
-  dev["project"] = app->project_name;
   char elf[APP_ELF_SHA256_SZ];
   esp_app_get_elf_sha256(elf, sizeof elf);
   dev["elf_sha256"] = elf;
