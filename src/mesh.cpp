@@ -1909,8 +1909,9 @@ void run_probe() {
     char during[24] = "none";
     if (r.first_ms[1] >= 0) snprintf(during, sizeof during, "first at %d ms", (int)r.first_ms[1]);
     if (!r.requested) {
-      logline("mesh", "probe %u watch: %s: %u adverts in %u ms before; no request went out (0x%x): %s", (unsigned)id,
-              address, r.heard[0], (unsigned)r.span_ms[0], r.error, error_name(r.error));
+      logline("mesh", "probe %u watch: %s interval %u: %u adverts in %u ms before; no link reported as made, failed (0x%x) "
+              "after %u ms: %s", (unsigned)id, address, p.interval_max, r.heard[0], (unsigned)r.span_ms[0], r.error,
+              (unsigned)r.request_ms, error_name(r.error));
     } else {
       logline("mesh",
               "probe %u watch: %s interval %u: %u adverts in %u ms before; request after %u ms; %s after %u ms with %u "
@@ -2003,6 +2004,9 @@ void task(void *) {
       continue;
     }
     if (!g_sessions) {
+      // Nothing to end while paused: left set, the flag returns idle() at once and this task spins
+      // above the loop task on its core, which then never runs.
+      g_reconnect = false;
       set_phase(Phase::Idle);
       idle(1000);
       continue;
