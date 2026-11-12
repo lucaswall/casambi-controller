@@ -378,7 +378,7 @@ void retract(const Network &fresh) {
 
 const char *state() { return g_state; }
 
-int64_t publish_age_s() { return g_published ? (millis() - g_last_publish) / 1000 : -1; }
+int64_t publish_age_s() { return g_published ? static_cast<int64_t>((millis() - g_last_publish) / 1000) : -1; }
 
 uint32_t reconnects() { return g_connections > 1 ? g_connections - 1 : 0; }
 

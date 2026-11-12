@@ -100,7 +100,8 @@ static uint32_t reboot_asked_at = 0;
 }
 
 static const char *cloud_status() { return cloud_text; }
-static int64_t cloud_age_s() { return schedule.done ? (millis() - schedule.ok_at) / 1000 : -1; }
+// Signed before the choice: a uint32_t branch would turn the -1 into 4294967295.
+static int64_t cloud_age_s() { return schedule.done ? static_cast<int64_t>((millis() - schedule.ok_at) / 1000) : -1; }
 static void refresh_network() { cloud_asked = true; }
 
 static bool use_network(const JsonDocument &doc) {

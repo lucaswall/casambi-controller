@@ -10,7 +10,8 @@
 #include <memory>
 #include <new>
 
-#include "body_reader.h"
+#include <StreamString.h>
+
 #include "log.h"
 #include "network_doc.h"
 #include "timing.h"
@@ -20,10 +21,11 @@ namespace {
 
 constexpr const char *kApi = "https://api.casambi.com";
 constexpr const char *kDeviceName = "casambi-controller";
-constexpr uint32_t kTimeoutMs = 15000;
+// On the board's WiFi a handshake took 7 s and others ran past 15 s; from a wired host, 0.7 s.
+constexpr uint32_t kTimeoutMs = 20000;
 // The whole fetch, three requests and one per missing fixture type. Its last request can still
-// run two steps past it, ending well inside the loop watchdog's 180 s (kLoopStuckMs, mesh.cpp).
-constexpr uint32_t kFetchMs = 90000;
+// run two steps past it, ending inside the loop watchdog's 180 s (kLoopStuckMs, mesh.cpp).
+constexpr uint32_t kFetchMs = 120000;
 
 // api.casambi.com chains to DigiCert Global Root G2 through GeoTrust TLS RSA CA G1, which expires
 // in 2027-11, and Mozilla stops trusting G2 for websites in 2029-04. DigiCert Global Root G3 and
@@ -113,29 +115,21 @@ constexpr int kErrSpool = -103;
 constexpr const char *kSpool = "/cloud.tmp";
 constexpr size_t kSpoolMax = 96 * 1024;
 
-using Reader = BodyReader<NetworkClient, bool (*)()>;
+uint32_t g_started = 0;  // the fetch's start
 
-uint32_t g_started = 0;  // the fetch's start, for the readers' deadline
-
-bool keep_waiting() {
-  delay(1);
-  return !elapsed(millis(), g_started, kFetchMs);
-}
-
-// One request; `consume` reads its body when the answer is 200 and returns 0 or a failure code.
-// HTTP/1.0 so the body is never chunked: the server closes the connection at its end. Each step
-// waits kTimeoutMs at most, and no longer than the fetch has left. `what` names it in the log,
-// with the heap it started with: a TLS session needs one large block.
-template <typename Consume>
-int request(NetworkClientSecure &tls, const char *what, const char *method, const char *url, const char *body,
-            const char *session, Consume &&consume) {
+// One request on the fetch's one HTTPClient, which keeps its TLS connection open from one request
+// to the next (HTTP/1.1 keep-alive): on the board's lossy WiFi each handshake took 7 s or ran out
+// its time, and each one fragments the heap. The body goes to `sink` when the answer is 200,
+// chunked or not. Each step waits kTimeoutMs at most, and no longer than the fetch has left.
+// `what` names it in the log, with the heap it started with.
+int request(HTTPClient &http, NetworkClientSecure &tls, const char *what, const char *method, const char *url,
+            const char *body, const char *session, Stream &sink) {
   const uint32_t spent = millis() - g_started;
   if (spent >= kFetchMs) return kErrTooLong;
   const uint32_t timeout = kFetchMs - spent < kTimeoutMs ? kFetchMs - spent : kTimeoutMs;
   const uint32_t heap = ESP.getFreeHeap(), block = ESP.getMaxAllocHeap(), at = millis();
+  const bool reused = tls.connected();
   tls.setHandshakeTimeout(timeout < 1000 ? 1 : timeout / 1000);  // seconds; HTTPClient's do not cover it
-  HTTPClient http;
-  http.useHTTP10(true);
   http.setTimeout(timeout);
   http.setConnectTimeout(timeout);
   if (!http.begin(tls, url)) return kErrBadUrl;
@@ -145,46 +139,40 @@ int request(NetworkClientSecure &tls, const char *what, const char *method, cons
   int code = body ? http.sendRequest(method, reinterpret_cast<uint8_t *>(const_cast<char *>(body)), strlen(body))
                   : http.sendRequest(method);
   if (code == HTTP_CODE_OK) {
-    Reader reader(http.getStream(), keep_waiting, timeout);
-    const int failed = consume(reader);
-    if (failed) code = elapsed(millis(), g_started, kFetchMs) ? kErrTooLong : failed;
+    const int n = http.writeToStream(&sink);
+    if (n < 0) code = elapsed(millis(), g_started, kFetchMs) ? kErrTooLong : n;
   }
-  http.end();
-  logline("cloud", "%s: %d in %u ms; heap %u, largest block %u before it", what, code, (unsigned)(millis() - at),
-          (unsigned)heap, (unsigned)block);
+  http.end();  // the connection stays open when the server allows
+  logline("cloud", "%s: %d in %u ms%s; heap %u, largest block %u before it", what, code, (unsigned)(millis() - at),
+          reused ? " on the open connection" : "", (unsigned)heap, (unsigned)block);
   return code;
 }
 
-// A small answer parsed as it arrives, through `filter` when there is one.
-int parse_into(Reader &reader, const JsonDocument *filter, JsonDocument &out) {
+// A small answer, parsed through `filter` when there is one.
+int small(HTTPClient &http, NetworkClientSecure &tls, const char *what, const char *method, const char *url,
+          const char *body, const char *session, const JsonDocument *filter, JsonDocument &out) {
+  StreamString text;
+  const int code = request(http, tls, what, method, url, body, session, text);
+  if (code != HTTP_CODE_OK) return code;
   const auto nesting = DeserializationOption::NestingLimit(kCloudNesting);
   const DeserializationError err = filter
-      ? deserializeJson(out, reader, DeserializationOption::Filter(*filter), nesting)
-      : deserializeJson(out, reader, nesting);
-  if (!err) return 0;
-  logerror("cloud", "answer unreadable: %s", err.c_str());
+      ? deserializeJson(out, text.c_str(), DeserializationOption::Filter(*filter), nesting)
+      : deserializeJson(out, text.c_str(), nesting);
+  if (!err) return code;
+  logerror("cloud", "%s answer unreadable: %s", what, err.c_str());
   return kErrUnreadable;
 }
 
-int spool(Reader &reader, size_t &bytes) {
+// The network answer, into a file as it arrives.
+int spool(HTTPClient &http, NetworkClientSecure &tls, const char *url, const char *body, const char *session,
+          size_t &bytes) {
   File f = LittleFS.open(kSpool, "w");
   if (!f) return kErrSpool;
-  uint8_t buf[256];
-  size_t n = 0;
-  bytes = 0;
-  for (int c; (c = reader.read()) >= 0;) {
-    buf[n++] = static_cast<uint8_t>(c);
-    if (n < sizeof buf) continue;
-    if (f.write(buf, n) != n || (bytes += n) > kSpoolMax) {
-      f.close();
-      return kErrSpool;
-    }
-    n = 0;
-  }
-  const bool ok = n == 0 || f.write(buf, n) == n;
-  bytes += n;
+  const int code = request(http, tls, "download", "PUT", url, body, session, f);
+  bytes = f.size();
   f.close();
-  return ok ? 0 : kErrSpool;
+  if (code == HTTP_CODE_OK && bytes > kSpoolMax) return kErrSpool;
+  return code;
 }
 
 // The spooled answer, parsed through the network filter.
@@ -241,12 +229,13 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
   g_started = millis();
   NetworkClientSecure tls;
   tls.setCACert(kRootCa);
+  HTTPClient http;
+  http.setReuse(true);
   char url[160];
 
   JsonDocument idDoc;
   snprintf(url, sizeof url, "%s/network/uuid/%s", kApi, uuid);
-  int code = request(tls, "lookup", "GET", url, nullptr, nullptr,
-                     [&](Reader &r) { return parse_into(r, nullptr, idDoc); });
+  int code = small(http, tls, "lookup", "GET", url, nullptr, nullptr, nullptr, idDoc);
   if (code != HTTP_CODE_OK) {
     say(tls, why, why_len, code == 404 ? "the cloud knows no network at this address" : "network lookup failed", code);
     return Result::Failed;
@@ -272,8 +261,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
   login.clear();
   JsonDocument sessionDoc;
   snprintf(url, sizeof url, "%s/network/%s/session", kApi, id);
-  code = request(tls, "login", "POST", url, body, nullptr,
-                 [&](Reader &r) { return parse_into(r, nullptr, sessionDoc); });
+  code = small(http, tls, "login", "POST", url, body, nullptr, nullptr, sessionDoc);
   memset(body, 0, sizeof body);  // it held the password
   if (code != HTTP_CODE_OK) {
     say(tls, why, why_len, code == 401 || code == 403 ? "the cloud refused the network password" : "login failed", code);
@@ -290,7 +278,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
   serializeJson(update, body, sizeof body);
   snprintf(url, sizeof url, "%s/network/%s/", kApi, id);
   size_t bytes = 0;
-  code = request(tls, "download", "PUT", url, body, session, [&](Reader &r) { return spool(r, bytes); });
+  code = spool(http, tls, url, body, session, bytes);
   if (code != HTTP_CODE_OK) {
     LittleFS.remove(kSpool);
     say(tls, why, why_len, code == 410 ? "the cloud says the network is gone" : "network download failed", code);
@@ -329,8 +317,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
     char what[32];
     snprintf(what, sizeof what, "fixture %lu", type);
     snprintf(url, sizeof url, "%s/fixture/%lu", kApi, type);
-    code = request(tls, what, "GET", url, nullptr, nullptr,
-                   [&](Reader &r) { return parse_into(r, &fixtureFilter, fixture); });
+    code = small(http, tls, what, "GET", url, nullptr, nullptr, &fixtureFilter, fixture);
     // A type the cloud does not have is final: its units are listed without a light. Anything else
     // fails the fetch, or the gap would be stored and every later check would answer UPTODATE.
     if (code == HTTP_CODE_NOT_FOUND) {
