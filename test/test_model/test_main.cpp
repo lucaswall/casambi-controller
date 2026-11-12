@@ -4,6 +4,7 @@
 
 #include <unity.h>
 
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -19,7 +20,7 @@ static FixtureType ted() {  // CBU-TED: a 2-bit read-only overheat flag, then an
   t.id = 526;
   t.state_len = 2;
   t.controls = 2;
-  t.control[0] = {ControlType::Other, 0, 2, 0, true};
+  t.control[0] = {ControlType::Overheat, 0, 2, 0, true};
   t.control[1] = {ControlType::Dimmer, 2, 8, 255, false};
   return t;
 }
@@ -43,11 +44,12 @@ static FixtureType relay() {  // CBU-ASD RELAY
   return t;
 }
 
-static FixtureType battery_switch() {  // battery and revision, nothing to light
+static FixtureType battery_switch() {  // Xpress: battery and revision, nothing to light
   FixtureType t{};
+  t.id = 239;
   t.state_len = 3;
   t.controls = 2;
-  t.control[0] = {ControlType::Other, 0, 8, 0, true};
+  t.control[0] = {ControlType::Battery, 0, 8, 0, true};
   t.control[1] = {ControlType::Other, 8, 16, 0, true};
   return t;
 }
@@ -57,6 +59,7 @@ static Unit unit(uint8_t id, std::initializer_list<uint8_t> raw, bool on = true)
   u.device_id = id;
   u.type = 0;
   u.reported = true;
+  u.heard = true;
   u.online = true;
   u.on = on;
   uint8_t i = 0;
@@ -273,6 +276,70 @@ void test_is_light_names_what_a_command_can_reach() {
   }
 }
 
+// The rankjie fork's battery_percentage (Android 3.21 mf3.C2): floor((203 - v) / 34 * 10 + 0.5)
+// into the app's curve, v clamped to 169..203.
+static int app_battery(uint32_t raw) {
+  static const int curve[] = {100, 96, 88, 79, 68, 57, 46, 35, 24, 12, 1};
+  const double v = raw < 169 ? 169 : raw > 203 ? 203 : raw;
+  return curve[static_cast<int>(std::floor((203 - v) / 34 * 10 + 0.5))];
+}
+
+void test_battery_percent_follows_the_app() {
+  TEST_ASSERT_EQUAL_INT(-1, battery_percent(0));
+  for (uint32_t raw : {1u, 57u, 99u, 100u}) TEST_ASSERT_EQUAL_INT(raw, battery_percent(raw));
+  for (uint32_t raw = 101; raw < 256; raw++) TEST_ASSERT_EQUAL_INT(app_battery(raw), battery_percent(raw));
+  TEST_ASSERT_EQUAL_INT(1, battery_percent(101));
+  TEST_ASSERT_EQUAL_INT(1, battery_percent(169));
+  TEST_ASSERT_EQUAL_INT(57, battery_percent(186));
+  TEST_ASSERT_EQUAL_INT(100, battery_percent(203));
+  TEST_ASSERT_EQUAL_INT(100, battery_percent(250));
+}
+
+void test_read_only_controls_read_back() {
+  TEST_ASSERT_EQUAL_INT(2, overheat_raw(unit(12, {0x22, 0x03}), ted()));
+  TEST_ASSERT_EQUAL_INT(1, overheat_raw(unit(12, {0x21, 0x03}), ted()));
+  TEST_ASSERT_EQUAL_INT(-1, battery_raw(unit(12, {0x22, 0x03}), ted()));
+  TEST_ASSERT_EQUAL_INT(0xBA, battery_raw(unit(9, {0xBA, 0x01, 0x00}), battery_switch()));
+  TEST_ASSERT_EQUAL_INT(-1, overheat_raw(unit(9, {0xBA, 0x01, 0x00}), battery_switch()));
+  Unit u = unit(12, {0x22, 0x03});
+  u.heard = false;  // an echo of a sent state is not a reading
+  TEST_ASSERT_EQUAL_INT(-1, overheat_raw(u, ted()));
+}
+
+void test_what_a_command_should_leave_reported() {
+  const FixtureType t = ted();
+  Expect e = expect_of(plan_light(unit(12, {0x22, 0x03}), t, -1, {false, -1}));
+  TEST_ASSERT_EQUAL(Expect::Kind::Off, e.kind);
+  e = expect_of(plan_light(unit(12, {0x02, 0x00}, false), t, -1, {true, -1}));
+  TEST_ASSERT_EQUAL(Expect::Kind::On, e.kind);
+  e = expect_of(plan_light(unit(12, {0x02, 0x00}), t, -1, {true, 200}));
+  TEST_ASSERT_EQUAL(Expect::Kind::State, e.kind);
+  TEST_ASSERT_EQUAL_HEX8(0x22, e.state[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x03, e.state[1]);
+}
+
+void test_reached_off_and_on() {
+  const Expect off{Expect::Kind::Off, {}}, on{Expect::Kind::On, {}};
+  TEST_ASSERT_TRUE(reached(unit(12, {0x02, 0x00}, false), ted(), off));
+  TEST_ASSERT_FALSE(reached(unit(12, {0x02, 0x00}, false), ted(), on));
+  TEST_ASSERT_TRUE(reached(unit(12, {0x22, 0x03}), ted(), on));
+  TEST_ASSERT_FALSE(reached(unit(12, {0x22, 0x03}), ted(), off));
+  TEST_ASSERT_TRUE(reached(unit(4, {0x01}), relay(), on));
+  TEST_ASSERT_TRUE(reached(unit(4, {0x00}), relay(), off));
+  TEST_ASSERT_FALSE(reached(unit(4, {0x00}), relay(), on));
+}
+
+void test_reached_a_state_compares_every_light_control() {
+  const FixtureType two = two_channel();
+  const Expect e = expect_of(plan_light(unit(3, {0x10, 0x20}), two, 1, {true, 0x80}));
+  TEST_ASSERT_FALSE(reached(unit(3, {0x10, 0x20}), two, e));
+  TEST_ASSERT_TRUE(reached(unit(3, {0x10, 0x80}), two, e));
+  TEST_ASSERT_FALSE(reached(unit(3, {0x11, 0x80}), two, e));
+  const Expect dim = expect_of(plan_light(unit(12, {0x02, 0x01}), ted(), -1, {true, 200}));
+  TEST_ASSERT_TRUE(reached(unit(12, {0x21, 0x03}), ted(), dim));  // the overheat bits moved
+  TEST_ASSERT_FALSE(reached(unit(12, {0x22, 0x02}), ted(), dim));
+}
+
 void test_scene_recall() {
   const Action a = plan_scene(11);
   TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
@@ -301,5 +368,10 @@ int main() {
   RUN_TEST(test_a_unit_with_nothing_to_light_gets_no_command);
   RUN_TEST(test_is_light_names_what_a_command_can_reach);
   RUN_TEST(test_scene_recall);
+  RUN_TEST(test_battery_percent_follows_the_app);
+  RUN_TEST(test_read_only_controls_read_back);
+  RUN_TEST(test_what_a_command_should_leave_reported);
+  RUN_TEST(test_reached_off_and_on);
+  RUN_TEST(test_reached_a_state_compares_every_light_control);
   return UNITY_END();
 }

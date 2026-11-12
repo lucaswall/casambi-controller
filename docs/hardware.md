@@ -79,6 +79,60 @@ not age them, and Home Assistant's availability counts it as up. The log says, p
 many units reported and which did not; each roll, and each weak link kept, is logged with its
 RSSI; the ready line counts the rolls and, after a drop, the time since it.
 
+## What the page says about the session
+
+The first test has the page and the serial log only, so every one-time fact is on the page as well
+as in the log. In the Mesh link card:
+
+- **node info**: the serving unit's first answer: version byte, MTU, flags and length (never its
+  nonce).
+- **longest silence**: the longest gap between packets that passed their MAC in this session or the
+  last; the session-ended line in the log repeats it.
+- **drops**, by reason: supervision timeout (`0x208`, the radio lost the unit), closed by the
+  gateway (`0x213`), desynchronised (8 packets in a row failing their MAC), other.
+- **commands confirmed**: light commands whose unit reported the commanded state within 2 s, with
+  the last and the longest wait. Units report a new state at once, not after the fade, so a long
+  wait is the mesh, not the light. *unconfirmed* counts units that did not; each also makes a
+  "no matching state report within 2 s" line in the log, one line per pass however many. *no-op*
+  counts commands to a light already in that state: *reported* when the unit reported anyway,
+  *silent* when it did not. *pushed out*: more than eight commands awaited at once, so the oldest
+  stopped being tracked. Scenes, and units offline by their last report, are not tracked. Nothing
+  is resent either way: these numbers are what would decide whether to.
+- **writes**: the last and the longest acknowledged operation write. Over 300 ms is logged.
+- **switch packets**: type-7 packets, the frames from units in them (copies counted apart), and
+  frames from clients (this board, the app, Home Assistant's integration on another host). The log
+  shows each unit frame once, 16 lines per 10 s at most.
+- **network config packet**: the length and first two bytes of the session's first type-9 packet.
+
+A light row reading **no report of the last command** means no report from that unit showed the
+commanded state within 2 s: the row may show the state the board sent, not one the unit reported.
+The unit's next report clears it. In the Device card, **wifi** names the WiFi channel, which shares
+the 2.4 GHz radio with the mesh link, and the access point's BSSID.
+
+**Raw unit states**, at the bottom, is collapsed and fetched only while open: one line per unit
+with its model, control layout (`dimmer@2/8` is an 8-bit dimmer at bit 2), the age of its last
+report, online or not, its flags, priority, `con`, `sid` and `extra` bytes (see "Incoming packets"
+in `docs/protocol.md`), the state bytes in hex, a battery reading (percent and raw byte), an
+overheat value (0 normal, 1 was overheated, 2 overheated, as rankjie/casambi-bt-hass reads it),
+and the same no-report marker.
+
+### On a first run, record
+
+1. Overnight with the lights idle: the longest silence per session, drops by reason, the longest
+   write, node info, the network config line, any "failed its MAC" line, and the WiFi channel.
+2. From Raw unit states: which units carry `con`, `sid` and `extra` and their values, each battery
+   reading (byte and percent), each overheat value, the state bytes of any unit with two dimmers,
+   and whether any fixture has both an `onoff` and a `dimmer` control.
+3. Each light off and on once, and one set to the level it already has: confirmed, last and longest
+   wait, no-op reported against silent, and any "no matching state report" line.
+4. With the serial log running, each button of a battery switch pressed once short and once held
+   over a second, slowly, noting the times: whether any frames arrive and, per press, the emitting
+   unit, the target type (6 or 18), opcode and payload; the mains units' NotifyInput frames; copies
+   and their delays; and whether client frames rise while a slider is dragged in the app. The
+   capture stays in `local/`.
+5. Memory, after a session with frames logged, Raw unit states open and one cloud fetch: the mesh
+   stack should keep 2 KB free and the loop's 1.5 KB; the largest heap block before and after.
+
 ## Updates and recovery
 
 Once the board is mounted, `make ota` is the only way to update it, so a bad image must not need

@@ -16,6 +16,7 @@
 #include "casambi_protocol.h"
 #include "connect_policy.h"
 #include "ecdh.h"
+#include "invocation.h"
 #include "log.h"
 #include "timing.h"
 
@@ -53,7 +54,12 @@ constexpr uint32_t kRssiEveryMs = 10000;
 // right after connecting.
 constexpr uint8_t kTries = 3;
 constexpr uint32_t kRetryMs = 500;
-constexpr uint32_t kSwitchLogEveryMs = 1000;
+// Well above the ~110 ms an acknowledged write took on a Pi (callosumnl/casambi-bt-webui).
+constexpr uint32_t kSlowWriteMs = 300;
+constexpr int32_t kSlowConfirmMs = 500;  // ten times the 54 ms a field echo took (casambi-bt-hass#41)
+// Every switch frame is logged for a capture, but a slider dragged elsewhere must not flood the log.
+constexpr uint8_t kFrameLines = 16;
+constexpr uint32_t kFrameWindowMs = 10000;
 constexpr size_t kRxMax = 244;  // a notification's payload at an MTU of 247
 constexpr UBaseType_t kRxDepth = 24;
 constexpr UBaseType_t kCmdDepth = kPendingCommands;
@@ -69,6 +75,7 @@ constexpr UBaseType_t kPriority = 2;
 constexpr BaseType_t kCore = 1;
 
 struct Rx {
+  uint32_t at;  // millis() when it arrived
   uint16_t len;
   uint8_t data[kRxMax];
 };
@@ -137,8 +144,17 @@ uint32_t g_logged_overflow = 0;
 uint32_t g_logged_dropped = 0;
 bool g_scanned = false;
 bool g_surveying = false;
-bool g_switch_logged = false;
-uint32_t g_switch_logged_at = 0;
+uint32_t g_valid_at = 0;  // the last packet that passed its MAC, as received
+// Once per session each.
+bool g_logged_mac = false;
+bool g_logged_config = false;
+bool g_logged_client = false;
+bool g_logged_stream = false;
+Confirmations g_confirm;
+CopyFilter g_copies;
+uint8_t g_frame_lines = 0;
+uint32_t g_frame_window_at = 0;
+uint32_t g_frames_unlogged = 0;
 
 void beat() {
   g_heartbeat = millis();
@@ -297,6 +313,7 @@ ClientCallbacks g_client_callbacks;
 
 void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
   Rx rx;
+  rx.at = millis();
   rx.len = static_cast<uint16_t>(len < kRxMax ? len : kRxMax);
   memcpy(rx.data, data, rx.len);
   if (xQueueSend(g_rx, &rx, 0) != pdTRUE) g_rx_overflow++;
@@ -478,14 +495,27 @@ void end_survey() {
   note_network_id();
 }
 
-bool write(const uint8_t *data, size_t len) {
+void note_write(uint32_t ms) {
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.last_write_ms = ms;
+    if (ms > g_stats.max_write_ms) g_stats.max_write_ms = ms;
+  }
+  if (ms > kSlowWriteMs) logline("mesh", "write took %u ms", (unsigned)ms);
+}
+
+// timed: an operation, whose write time decides whether writes without response are worth it.
+bool write(const uint8_t *data, size_t len, bool timed = false) {
   const bool response = g_chr->canWrite();
   for (uint8_t i = 0; i < kTries && !g_link_lost; i++) {
     if (i) {
       beat();
       vTaskDelay(pdMS_TO_TICKS(kRetryMs));
     }
-    if (g_chr->writeValue(data, len, response)) return true;
+    const uint32_t start = millis();
+    const bool ok = g_chr->writeValue(data, len, response);
+    if (timed) note_write(millis() - start);
+    if (ok) return true;
   }
   return false;
 }
@@ -572,6 +602,10 @@ bool handshake(End &end) {
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.gateway_unit = g_info.unit;
+    g_stats.node_bytes = static_cast<uint8_t>(first.size() < 255 ? first.size() : 255);
+    g_stats.node_version = first.data()[1];
+    g_stats.node_mtu = g_info.mtu;
+    g_stats.node_flags = g_info.flags;
     advertised = g_nodes.target().unit;
     mismatch = g_nodes.on_node_info(g_info.unit);
   }
@@ -647,9 +681,15 @@ bool handshake(End &end) {
   g_logged_replay = false;
   g_back_at = answered;
   g_last_valid_rx = answered;
+  g_valid_at = rx.at;
   g_bad_in_row = 0;
   g_reported = 0;
   g_first_report_ms = -1;
+  g_logged_mac = g_logged_config = g_logged_client = g_logged_stream = false;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.longest_gap_ms = 0;
+  }
   char byte1[32] = "";
   if (role >= 0) snprintf(byte1, sizeof byte1, ", byte 1 = %d (role, inferred)", role);
   logline("mesh",
@@ -664,7 +704,7 @@ bool send(const Action &a) {
   const size_t m = data_packet(g_out_counter, op, n, packet, sizeof packet);
   outgoing_nonce(g_info.nonce, g_out_counter, nonce);
   const size_t len = encrypt_then_mac(g_key, nonce, packet, m, sealed, sizeof sealed);
-  if (n == 0 || m == 0 || len == 0 || !write(sealed, len)) return false;
+  if (n == 0 || m == 0 || len == 0 || !write(sealed, len, true)) return false;
   g_out_counter++;
   // Not casambi-bt's per-session count: the app reads origin >> 8 as the sender (rankjie fork).
   g_origin = next_origin(g_origin);
@@ -673,10 +713,26 @@ bool send(const Action &a) {
   return true;
 }
 
+// "unit 3 channel 2", and "on at 128", "on" or "off".
+void command_text(const Command &c, char *unit, size_t unit_cap, char *state, size_t state_cap) {
+  if (c.channel >= 0) {
+    snprintf(unit, unit_cap, "unit %u channel %d", c.id, c.channel + 1);
+  } else {
+    snprintf(unit, unit_cap, "unit %u", c.id);
+  }
+  if (c.light.on && c.light.brightness >= 0) {
+    snprintf(state, state_cap, "on at %d", c.light.brightness);
+  } else {
+    snprintf(state, state_cap, "%s", c.light.on ? "on" : "off");
+  }
+}
+
 // False only when the link failed under it; a command naming nothing known is logged and spent.
 bool execute(const Command &c) {
   Action a{};
   int index = -1;
+  Track how = Track::None;
+  Expect what{};
   {
     std::lock_guard<std::mutex> hold(g_model);
     if (c.kind == Command::Kind::Scene) {
@@ -693,39 +749,149 @@ bool execute(const Command &c) {
         logerror("mesh", "unit %u channel %d is not a light this network has", c.id, c.channel);
         return true;
       }
+      // Before the local echo below changes what the unit holds.
+      what = expect_of(a);
+      how = track(g_net->units[index], *t, what, g_confirm.awaited(static_cast<uint8_t>(index)));
     }
   }
+  // Before the write, which waits for its response: the unit's report can arrive meanwhile.
+  const uint32_t sent_at = millis();
   if (!send(a)) return false;
+  if (how != Track::None) {
+    const uint64_t bit = uint64_t{1} << index;
+    g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c);
+  }
   if (a.state && index >= 0) {
     std::lock_guard<std::mutex> hold(g_model);
     Unit &u = g_net->units[index];
     apply_sent_state(u, *g_net->type_of(u), a);
     g_changed.fetch_or(uint64_t{1} << index);
   }
-  char level[16] = "";
-  if (c.light.brightness >= 0) snprintf(level, sizeof level, " at %d", c.light.brightness);
   if (c.kind == Command::Kind::Scene) {
     logline("mesh", "scene %u", c.id);
-  } else if (c.channel >= 0) {
-    logline("mesh", "unit %u channel %d %s%s", c.id, c.channel + 1, c.light.on ? "on" : "off", level);
   } else {
-    logline("mesh", "unit %u %s%s", c.id, c.light.on ? "on" : "off", level);
+    char unit[32], state[16];
+    command_text(c, unit, sizeof unit, state, sizeof state);
+    logline("mesh", "%s %s", unit, state);
   }
   return true;
 }
 
-// Logged for a capture: the decoder casambi-bt has was confirmed on EnOcean switches, not on a
-// Casambi one. Unit ids and opcodes, no key material.
-void log_switch_packet(const uint8_t *body, int n) {
-  if (g_switch_logged && !elapsed(millis(), g_switch_logged_at, kSwitchLogEveryMs)) return;
-  g_switch_logged = true;
-  g_switch_logged_at = millis();
-  constexpr int kPerLine = 96;
+// Every serve pass. An entry's units that never showed the state are marked for the page, and
+// the misses go in one line: an area call must not flood the log, let alone the error ring.
+void expire_confirmations() {
+  char text[200];
+  size_t used = 0;
+  bool cut = false;
+  if (g_confirm.count()) {
+    std::lock_guard<std::mutex> hold(g_model);
+    g_confirm.expire(millis(), [&](const Sent &s) {
+      for (uint8_t i = 0; i < g_net->nunits; i++) {
+        if (s.expect >> i & 1) g_net->units[i].unconfirmed = true;
+      }
+      if (!s.expect || cut) return;
+      char unit[32], state[16];
+      command_text(s.cmd, unit, sizeof unit, state, sizeof state);
+      const int n = snprintf(text + used, sizeof text - used, "%s%s (%s)", used ? ", " : "", unit, state);
+      if (n > 0 && used + n < sizeof text) {
+        used += n;
+      } else {
+        text[used] = '\0';
+        cut = true;
+      }
+    });
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.confirm = g_confirm.counts();
+  }
+  if (!used) return;
+  logline("mesh", "no matching state report within %us: %s%s", (unsigned)(kConfirmMs / 1000), text, cut ? ", ..." : "");
+}
+
+void log_frame(const Frame &f) {
+  char from[16] = "a client", name[24] = "", handle[16] = "", hex[2 * 63 + 1] = "";
+  if (!is_client_frame(f)) snprintf(from, sizeof from, "unit %u", (unsigned)(f.origin >> 8));
+  if (f.opcode >= kButtonEventOp && f.opcode < kButtonEventOp + 8) {
+    snprintf(name, sizeof name, " (ButtonEvent %d)", f.opcode - kButtonEventOp);
+  } else if (f.opcode >= kNotifyInputOp && f.opcode < kNotifyInputOp + 8) {
+    snprintf(name, sizeof name, " (NotifyInput %d)", f.opcode - kNotifyInputOp);
+  }
+  if (f.handle >= 0) snprintf(handle, sizeof handle, " handle %d", f.handle);
+  for (uint8_t i = 0; i < f.len; i++) snprintf(hex + 2 * i, 3, "%02x", f.payload[i]);
+  logline("mesh", "switch frame from %s to unit %u/type %u: op %u%s origin %04x age 0x%04x life %u%s payload %s", from,
+          (unsigned)(f.target >> 8), (unsigned)(f.target & 0xFF), f.opcode, name, f.origin, f.age, f.lifetime, handle,
+          hex);
+}
+
+// Closes a rate window that has run its 10 s, saying what it held back.
+void frame_budget() {
+  if (!g_frame_lines || !elapsed(millis(), g_frame_window_at, kFrameWindowMs)) return;
+  if (g_frames_unlogged) logline("mesh", "%u switch frames not logged (rate limit)", (unsigned)g_frames_unlogged);
+  g_frame_lines = 0;
+  g_frames_unlogged = 0;
+}
+
+void log_hex(const char *what, const uint8_t *body, size_t n) {
+  constexpr size_t kPerLine = 96;
   char hex[2 * kPerLine + 1];
-  for (int at = 0; at < n; at += kPerLine) {
-    const int m = n - at < kPerLine ? n - at : kPerLine;
-    for (int i = 0; i < m; i++) snprintf(hex + 2 * i, 3, "%02x", body[at + i]);
-    logline("mesh", "switch packet, %d bytes, from %d: %s", n, at, hex);
+  for (size_t at = 0; at < n; at += kPerLine) {
+    const size_t m = n - at < kPerLine ? n - at : kPerLine;
+    for (size_t i = 0; i < m; i++) snprintf(hex + 2 * i, 3, "%02x", body[at + i]);
+    logline("mesh", "%s, %u bytes, from %u: %s", what, (unsigned)n, (unsigned)at, hex);
+  }
+}
+
+// Unit ids, opcodes and payloads, no key material. Frames from units are what a capture of a
+// Casambi switch needs; whether clients' operations echo back as frames is not known, so they are
+// counted apart and only the first is shown.
+void log_frames(const uint8_t *body, size_t n, uint32_t at) {
+  frame_budget();
+  uint32_t frames = 0, copies = 0, clients = 0;
+  const bool whole = parse_invocations(body, n, [&](const Frame &f) {
+    if (is_client_frame(f)) {
+      clients++;
+      if (!g_logged_client) {
+        g_logged_client = true;
+        log_frame(f);
+      }
+      return;
+    }
+    frames++;
+    if (g_copies.copy(f, at)) {
+      copies++;
+    } else if (g_frame_lines < kFrameLines) {
+      if (!g_frame_lines++) g_frame_window_at = millis();
+      log_frame(f);
+    } else {
+      g_frames_unlogged++;
+    }
+  });
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.switch_frames += frames;
+    g_stats.switch_copies += copies;
+    g_stats.client_frames += clients;
+  }
+  if (!whole && !g_logged_stream) {
+    g_logged_stream = true;
+    log_hex("switch packet that did not parse", body, n);
+  }
+}
+
+// Only its length and first two bytes: the body is the network's configuration.
+void note_config(const uint8_t *body, size_t n) {
+  if (g_logged_config) return;
+  g_logged_config = true;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.config_bytes = static_cast<int16_t>(n);
+    g_stats.config_head = n >= 2 ? be16(body) : 0;
+  }
+  if (n >= 2) {
+    logline("mesh", "network config packet: %u bytes, type bytes %02x %02x", (unsigned)n, body[0], body[1]);
+  } else {
+    logline("mesh", "network config packet: %u bytes", (unsigned)n);
   }
 }
 
@@ -751,6 +917,12 @@ void handle(const Rx &rx) {
   }
   if (n < 1) {
     if (g_bad_in_row < 255) g_bad_in_row++;
+    if (!g_logged_mac) {
+      g_logged_mac = true;
+      char head[17] = "";
+      for (uint16_t i = 0; i < rx.len && i < 8; i++) snprintf(head + 2 * i, 3, "%02x", rx.data[i]);
+      logerror("mesh", "a notification failed its MAC: %u bytes, starting %s", rx.len, head);
+    }
     return;
   }
   if (replayed) {
@@ -763,33 +935,65 @@ void handle(const Rx &rx) {
   g_in_counter = counter;
   g_bad_in_row = 0;
   g_last_valid_rx = millis();
-  if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) log_switch_packet(body, n);
-  if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;  // config echoes
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    if (rx.at - g_valid_at > g_stats.longest_gap_ms) g_stats.longest_gap_ms = rx.at - g_valid_at;
+  }
+  g_valid_at = rx.at;
+  const size_t len = static_cast<size_t>(n - 1);
+  if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) log_frames(body + 1, len, rx.at);
+  if (body[0] == static_cast<uint8_t>(Packet::NetworkConfig)) note_config(body + 1, len);
+  if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;
   const uint32_t now = millis();
   if (g_first_report_ms < 0) g_first_report_ms = static_cast<int32_t>(now - g_back_at);
   g_report_at = now;
-  std::lock_guard<std::mutex> hold(g_model);
-  const bool whole = parse_unit_states(body + 1, static_cast<size_t>(n - 1), [now](const UnitReport &r) {
-    const int i = g_net->unit_index(r.id);
-    if (i < 0) return;
-    if (!(g_reported >> i & 1)) {
-      g_reported |= uint64_t{1} << i;
-      g_burst_ms = now - g_back_at;
-    }
-    Unit &u = g_net->units[i];
-    uint8_t raw[kMaxState] = {0};
-    memcpy(raw, r.state, r.state_len < kMaxState ? r.state_len : kMaxState);
-    const bool changed = !u.reported || u.online != r.online || u.on != r.on || memcmp(u.raw, raw, kMaxState) != 0;
-    memcpy(u.raw, raw, kMaxState);
-    u.online = r.online;
-    u.on = r.on;
-    u.reported = true;
-    if (changed) g_changed.fetch_or(uint64_t{1} << i);
-  });
+  struct Late {
+    uint8_t id;
+    int32_t ms;
+  } late[kConfirmSlots];
+  uint8_t nlate = 0;
+  bool whole;
+  {
+    std::lock_guard<std::mutex> hold(g_model);
+    whole = parse_unit_states(body + 1, len, [&](const UnitReport &r) {
+      const int i = g_net->unit_index(r.id);
+      if (i < 0) return;
+      if (!(g_reported >> i & 1)) {
+        g_reported |= uint64_t{1} << i;
+        g_burst_ms = now - g_back_at;
+      }
+      Unit &u = g_net->units[i];
+      uint8_t raw[kMaxState] = {0};
+      memcpy(raw, r.state, r.state_len < kMaxState ? r.state_len : kMaxState);
+      // Not con, sid or extra: nothing published carries them, and a scene recall moves sid.
+      const bool changed = !u.reported || u.online != r.online || u.on != r.on || memcmp(u.raw, raw, kMaxState) != 0;
+      memcpy(u.raw, raw, kMaxState);
+      u.online = r.online;
+      u.on = r.on;
+      u.reported = u.heard = true;
+      u.flags = r.flags;
+      u.priority = r.priority;
+      u.con = r.con;
+      u.sid = r.sid;
+      u.extra = r.extra;
+      u.reported_at = rx.at;
+      u.unconfirmed = false;
+      if (changed) g_changed.fetch_or(uint64_t{1} << i);
+      const FixtureType *t = g_net->type_of(u);
+      if (!t) return;
+      const int32_t ms =
+          g_confirm.on_report(static_cast<uint8_t>(i), rx.at, [&](const Expect &e) { return reached(u, *t, e); });
+      if (ms > kSlowConfirmMs && nlate < kConfirmSlots) late[nlate++] = {r.id, ms};
+    });
+  }
+  for (uint8_t i = 0; i < nlate; i++) {
+    logline("mesh", "unit %u reported its new state after %d ms", late[i].id, (int)late[i].ms);
+  }
   if (!whole) logerror("mesh", "a unit state packet ended mid-entry (%d bytes)", n);
 }
 
 void log_side_counters() {
+  frame_budget();
   uint32_t requests;
   ParamRequest r;
   {
@@ -980,6 +1184,7 @@ End serve() {
       g_pending.requeue(c);
       return g_link_lost ? End::Dropped : End::WriteFailed;
     }
+    expire_confirmations();
     if (elapsed(millis(), g_last_rssi, kRssiEveryMs)) {
       g_last_rssi = millis();
       const int rssi = g_client->getRssi();
@@ -1004,6 +1209,11 @@ void ended(End end) {
     g_dropped_at = millis();
     g_was_dropped = true;
   }
+  uint32_t gap;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    gap = g_stats.longest_gap_ms;
+  }
   char text[sizeof g_stats.last_disconnect] = "";
   switch (end) {
     default:  // Asked: serve() ends no other way
@@ -1018,6 +1228,11 @@ void ended(End end) {
       snprintf(text, sizeof text, "a write failed on a live link; hung up after %us", secs);
       break;
   }
+  const size_t used = strlen(text);
+  if (used) {
+    snprintf(text + used, sizeof text - used, ", longest silence %u.%u s", (unsigned)(gap / 1000),
+             (unsigned)(gap % 1000 / 100));
+  }
   snprintf(g_why, sizeof g_why, "%s", text);
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -1025,6 +1240,11 @@ void ended(End end) {
     if (lasted > g_stats.longest_session_ms) g_stats.longest_session_ms = lasted;
     if (end == End::Asked) return;
     memcpy(g_stats.last_disconnect, text, sizeof text);
+    if (end == End::Dropped) {
+      uint32_t &by = reason == 0x208 ? g_stats.drops_timeout : reason == 0x213 ? g_stats.drops_closed : g_stats.drops_other;
+      by++;
+    }
+    if (end == End::Desynchronised) g_stats.drops_desync++;
     if (end != End::WriteFailed) g_stats.drops++;
   }
   logerror("mesh", "session ended: %s", text);
@@ -1083,6 +1303,7 @@ void task(void *) {
     if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) && settle(end) &&
         gate(end)) {
       end = serve();
+      g_confirm.clear();
       if (g_surveying) end_survey();
       ended(end);
     }

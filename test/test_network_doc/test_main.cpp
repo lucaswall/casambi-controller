@@ -124,7 +124,7 @@ void test_fixture_controls() {
   const FixtureType &t = net.types[0];
   TEST_ASSERT_EQUAL_UINT32(526, t.id);
   TEST_ASSERT_EQUAL_UINT8(2, t.state_len);
-  TEST_ASSERT_EQUAL(ControlType::Other, t.control[0].type);
+  TEST_ASSERT_EQUAL(ControlType::Overheat, t.control[0].type);
   TEST_ASSERT_TRUE(t.control[0].readonly);
   TEST_ASSERT_EQUAL(ControlType::Dimmer, t.control[1].type);
   TEST_ASSERT_EQUAL_UINT16(2, t.control[1].offset);
@@ -234,9 +234,16 @@ void test_control_types_match_in_any_case() {
   stored(doc);
   doc["fixtures"][0]["controls"][1]["type"] = "Dimmer";
   doc["fixtures"][1]["controls"][0]["type"] = "ONOFF";
+  doc["fixtures"][0]["controls"][0]["type"] = "Overheat";
+  doc["fixtures"][1]["controls"][1]["type"] = "battery";
   TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
   TEST_ASSERT_EQUAL(ControlType::Dimmer, net.types[0].control[1].type);
   TEST_ASSERT_EQUAL(ControlType::OnOff, net.types[1].control[0].type);
+  TEST_ASSERT_EQUAL(ControlType::Overheat, net.types[0].control[0].type);
+  TEST_ASSERT_EQUAL(ControlType::Battery, net.types[1].control[1].type);
+  doc["fixtures"][1]["controls"][1]["type"] = "revision";
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL(ControlType::Other, net.types[1].control[1].type);
 }
 
 void test_fixture_usable_checks_one_definition() {

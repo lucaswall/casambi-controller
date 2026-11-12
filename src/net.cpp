@@ -71,7 +71,8 @@ void loop() {
     g_was_up = up;
     if (up) {
       snprintf(g_ip, sizeof g_ip, "%s", WiFi.localIP().toString().c_str());
-      logline("wifi", "up, ip %s, rssi %d dBm", g_ip, static_cast<int>(WiFi.RSSI()));
+      logline("wifi", "up, ip %s, rssi %d dBm, channel %d, BSSID %s", g_ip, static_cast<int>(WiFi.RSSI()),
+              static_cast<int>(WiFi.channel()), WiFi.BSSIDstr().c_str());
     } else {
       g_ip[0] = '\0';
       // The station reconnects on its own; mDNS and the OTA listener come back with it.

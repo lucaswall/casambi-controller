@@ -23,7 +23,7 @@ constexpr size_t kFirmwareLen = 12;
 constexpr size_t kNetworkIdLen = 33;
 constexpr size_t kMaxKey = 32;
 
-enum class ControlType : uint8_t { Dimmer, OnOff, Other };
+enum class ControlType : uint8_t { Dimmer, OnOff, Battery, Overheat, Other };
 
 struct Control {
   ControlType type;
@@ -50,8 +50,17 @@ struct Unit {
   int8_t type;  // index into Network::types, -1 when the cloud had no definition for it
   uint8_t raw[kMaxState];
   bool reported;  // a state has arrived from the mesh, or been sent to it, since boot
+  bool heard;     // a report has arrived from the mesh since boot
   bool online;
   bool on;
+  // The last report's own bytes (UnitReport), and when it arrived.
+  uint8_t flags;
+  uint8_t priority;
+  int16_t con;
+  int16_t sid;
+  uint8_t extra;
+  uint32_t reported_at;  // millis()
+  bool unconfirmed;  // no report showed the last light command's state in time; the next report clears it
 };
 
 struct Scene {
@@ -182,6 +191,30 @@ inline bool unit_is_on(const Unit &u, const FixtureType &t) {
   return u.on;
 }
 
+// --- read-only controls ----------------------------------------------------------------------
+
+// The official Android app 3.21's battery conversion (mf3.C2), restated from the rankjie fork's
+// casambi-bt-hass diagnostic_sensor.py: 0 is no reading, 1..100 a percentage, above that a curve
+// over 169..203.
+constexpr uint8_t kBatteryCurve[] = {100, 96, 88, 79, 68, 57, 46, 35, 24, 12, 1};
+
+inline int battery_percent(uint32_t raw) {
+  if (raw == 0) return -1;
+  if (raw <= 100) return static_cast<int>(raw);
+  const uint32_t v = raw < 169 ? 169 : raw > 203 ? 203 : raw;
+  return kBatteryCurve[(10 * (203 - v) + 17) / 34];
+}
+
+// -1: the fixture has no such control, or the unit has not reported.
+inline int control_raw(const Unit &u, const FixtureType &t, ControlType type) {
+  const Control *c = nth_control(t, type, 0);
+  return c && u.heard ? static_cast<int>(get_bits(u.raw, t.state_len, c->offset, c->length)) : -1;
+}
+
+inline int battery_raw(const Unit &u, const FixtureType &t) { return control_raw(u, t, ControlType::Battery); }
+
+inline int overheat_raw(const Unit &u, const FixtureType &t) { return control_raw(u, t, ControlType::Overheat); }
+
 // --- commands --------------------------------------------------------------------------------
 
 struct LightCommand {
@@ -284,6 +317,38 @@ inline void apply_sent_state(Unit &u, const FixtureType &t, const Action &a) {
     }
   }
   u.on = any;
+}
+
+// --- confirmation ----------------------------------------------------------------------------
+
+// What a sent light command should make the unit report.
+struct Expect {
+  enum class Kind : uint8_t { Off, On, State } kind;
+  uint8_t state[kMaxState];
+};
+
+inline Expect expect_of(const Action &a) {
+  Expect e{Expect::Kind::State, {}};
+  if (a.op == OpCode::SetState) {
+    memcpy(e.state, a.payload, kMaxState);
+  } else {
+    e.kind = a.payload[0] == 0 ? Expect::Kind::Off : Expect::Kind::On;
+  }
+  return e;
+}
+
+// Read-only controls are left out: an overheat flag can change under any command.
+inline bool reached(const Unit &u, const FixtureType &t, const Expect &e) {
+  if (e.kind == Expect::Kind::Off) return !unit_is_on(u, t);
+  if (e.kind == Expect::Kind::On) return unit_is_on(u, t);
+  for (uint8_t i = 0; i < t.controls; i++) {
+    const Control &c = t.control[i];
+    if ((c.type == ControlType::Dimmer || c.type == ControlType::OnOff) &&
+        get_bits(u.raw, t.state_len, c.offset, c.length) != get_bits(e.state, t.state_len, c.offset, c.length)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace casambi

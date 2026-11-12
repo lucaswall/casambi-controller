@@ -11,6 +11,7 @@
 #include "casambi_model.h"
 #include "casambi_protocol.h"
 #include "command_queue.h"
+#include "confirm.h"
 
 namespace casambi::mesh {
 
@@ -29,6 +30,7 @@ struct Stats {
   uint32_t attempts;        // connection attempts
   uint32_t sessions;        // handshakes completed
   uint32_t drops;           // ready sessions lost to the radio or to a desynchronised session
+  uint32_t drops_timeout, drops_closed, drops_desync, drops_other;  // by reason: 0x208, 0x213, MACs, the rest
   uint32_t failures;        // attempts that never reached ready
   int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
   int32_t link_rssi;        // the live connection, 0 while down
@@ -44,6 +46,10 @@ struct Stats {
   int16_t auth_bytes = -1;    // the authentication answer's length, -1 until one is read
   int16_t auth_code = -1;     // its first byte, -1 until one is read
   int16_t auth_role = -1;     // its second byte after 05, read as the key's role; -1 unknown
+  uint8_t node_bytes;         // the last first read's length, 0 before one; then its fields, never its nonce
+  uint8_t node_version;
+  uint8_t node_mtu;
+  uint16_t node_flags;
   KexForm kex_form;           // what the next or current key exchange sends
   bool kex_locked;            // a session in that form lasted: kept for the boot
   int16_t burst_units = -1;   // units the last state burst reported; -1 before one ended
@@ -52,20 +58,28 @@ struct Stats {
   uint32_t burst_ms;          // when its last unit first reported, from the authentication
   uint32_t session_ms;      // how long the current session has been ready, 0 while down
   uint32_t valid_rx_age_ms;  // since the last packet that passed its MAC, 0 while down
+  uint32_t longest_gap_ms;   // between such packets, in this session or the last
   uint32_t longest_session_ms;
   uint32_t last_reconnect_ms;  // from the last drop to ready again
   uint32_t interval_us;        // connection interval and supervision timeout in force
   uint32_t supervision_ms;
   uint16_t mtu;
   uint32_t packets_in, packets_out, bad_packets;
-  uint32_t switch_packets;     // type 7, not decoded yet: logged for a capture
+  uint32_t last_write_ms, max_write_ms;  // an operation's write, each try
+  uint32_t switch_packets;     // type 7: invocation frames, logged for a capture
+  uint32_t switch_frames;      // those frames from units, copies included
+  uint32_t switch_copies;
+  uint32_t client_frames;      // from clients: this board, the app, another controller
+  int16_t config_bytes = -1;   // the last session's first type-9 body, after its type; -1 none
+  uint16_t config_head;        // its first two bytes
+  ConfirmCounts confirm;
   uint32_t param_requests;
   ParamRequest last_request;
   bool surveying;              // a survey scan is running inside the session
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
   char last_failure[192];  // the longest, a drop with its reason, target and key-exchange form, is 158
-  char last_disconnect[112];
+  char last_disconnect[128];
 };
 
 struct Advertiser {

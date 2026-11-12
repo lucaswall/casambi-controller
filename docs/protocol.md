@@ -155,18 +155,43 @@ Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
 
 ## Incoming packets
 
-After decryption the first byte is the type: 6 unit states, 7 switch events, 9 the network's
-configuration (ignored). Switch events are not decoded yet: the page counts them and the log
-shows a body at most once a second, so a capture can show what a Casambi switch sends.
+After decryption the first byte is the type: 6 unit states, 7 invocation frames, 9 the network's
+configuration. Of type 9 the board logs only the length and first two bytes of the first one per
+session, and shows them on the page: the rest is the network's configuration, never logged or
+served.
 
 Each packet's 4-byte counter must be greater than the last one's, counting from the
 authentication answer; an older one is dropped as a replay, counted as a bad packet, and the
 first per session is logged with both counters. casambi-bt does not check it.
 
-A unit-state body is a run of entries: `id`, `flags`, a byte whose high nibble is the state
-length minus one, up to three optional bytes (flags `04`, `08`, `10`; casambi-bt guesses con
-and sid for the first two), the state, and `(flags >> 6) & 3` padding bytes. Flag `01` is on,
-`02` online.
+A unit-state body is a run of records: `id`, `flags`, a byte whose high nibble is the state
+length minus one and whose low nibble is the priority, then `con` (flag `04`), `sid` (flag `08`)
+and `extra` (flag `10`; `FF` when absent), the state, and `(flags >> 6) & 3` padding bytes. Flag
+`01` is on, `02` online. The three optional bytes' names are the official app's, as the rankjie
+fork's parser reads them; casambi-bt steps over them. Their meaning is inferred: Casambi's cloud
+API gives a unit a condition (0, 128 or 160 is ok) and an active scene id, so `con` is probably the
+condition and `sid` the active scene. In every public record `con` is `80` and `sid` 1, 4 or 26,
+and `extra` mostly equals the first state byte, an Xpress's too, so it is probably a level rather
+than a battery reading. The board keeps the three per unit and shows them under Raw unit states;
+they alone never count as a change of state, so a scene recall that moves `sid` republishes nothing.
+
+A type-7 body is a stream of invocation frames, laid out as casambi-bt's `parse_invocation_stream`
+reads it (the official app's `C1775b.Q`), and ending when fewer than 9 bytes remain:
+
+`<flags:2 BE> <opcode> <origin:2 BE> <target:2 BE> <age:2 BE> [<handle>] <payload>`
+
+- flags: lifetime `(flags >> 11) & 15`, a handle byte when `0200` is set, payload length `flags & 3F`
+- origin: the emitting unit in the high byte and its own counter in the low (rankjie fork); a high
+  byte of 0 is a client: this board, the app, another controller
+- target: `unit << 8 | type`; the app names opcodes 29–36 ButtonEvent 0–7 (target type 6) and
+  64–71 NotifyInput 0–7 (type 18)
+
+The board decodes no events from them yet; it logs them for a capture of what a Casambi switch
+sends. Each frame from a unit is logged once: the same origin, opcode, target and payload seen
+again within max(5 s, twice the lifetime) is a copy, counted and not logged (a release arrived
+twice, 1.35 s apart and its age grown, in fdebrus/casambi-ha PR #50). At most 16 frame lines per
+10 s; the rest are counted in a line of their own. Frames from clients are counted apart, and only
+the first per session is logged. A stream that does not parse is logged in hex once per session.
 
 ## State bytes
 
@@ -174,6 +199,11 @@ A fixture type lists controls by bit offset and length, little-endian across the
 A CBU-TED's 2-byte state is a 2-bit read-only overheat field and then an 8-bit dimmer at bit 2,
 so dimmer 200 over overheat `10` is `22 03`. A command that changes one control rewrites only that
 control's bits and sends the whole state, so read-only and unknown fields survive it.
+
+An Xpress's 3-byte state is an 8-bit read-only battery byte and a 16-bit revision. The battery byte
+reads as the official app reads it (provisional, see the differences): 0 is no reading, 1 to 100 a
+percentage, and anything above is clamped to 169–203 and looked up in an 11-step curve,
+`100 96 88 79 68 57 46 35 24 12 1` at index `round((203 − v) / 3.4)`.
 
 ## Differences from casambi-bt
 
@@ -196,3 +226,5 @@ are in `docs/code-standards.md`.
 | A link below -85 dBm, read after that wait, is hung up and dialled again: at most twice, never while commands are held, and within 8 s of a drop | keeps whichever unit answered | akumap/esp32-casambi (MIT), on ESP32 hardware; the last draw is always kept |
 | The board dials the strongest light's own address, by the rules under "The network" | dials the network address only | Casambi support article 12000103988 (the app connects to the first unit it sees, usually the strongest); the rankjie fork (Apache-2.0), on a real network: authenticated through a chosen unit's own address, first read confirming it; akumap/esp32-casambi (MIT), on ESP32: the network address is a draw among units. Falls back to the network address by itself after two failed node attempts, logged |
 | The network id is read from the configured address's own short advertisement | not read | the official app, as the rankjie fork's `select_gateway` restates it (Apache-2.0); casambi-bt-hass#53 shows the short form repeated elsewhere, so no other address is read |
+| A unit state's optional bytes are read as `con`, `sid` and `extra` and kept per unit | stepped over | the official app's parser as the rankjie fork's `_parseUnitStates` restates it (Apache-2.0); the offsets are casambi-bt's, nothing sent changes |
+| Provisional: the battery byte reads as a percentage by the app's curve ("State bytes") | not read | rankjie/casambi-bt-hass `diagnostic_sensor.py`, restating the official Android app 3.21 (`mf3.C2`); that repository has no licence, so only the numbers are restated. Not yet checked against an Xpress |

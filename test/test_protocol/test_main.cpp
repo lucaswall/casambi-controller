@@ -203,6 +203,39 @@ void test_unit_states_match_the_library() {
   TEST_ASSERT_EQUAL_HEX8(0x44, seen[3].state[0]);
 }
 
+static void assert_report(const UnitReport &r, uint8_t id, uint8_t flags, uint8_t priority, int16_t con, int16_t sid,
+                          uint8_t extra, const char *state) {
+  TEST_ASSERT_EQUAL_UINT8(id, r.id);
+  TEST_ASSERT_EQUAL_HEX8(flags, r.flags);
+  TEST_ASSERT_EQUAL_UINT8(priority, r.priority);
+  TEST_ASSERT_EQUAL_INT16(con, r.con);
+  TEST_ASSERT_EQUAL_INT16(sid, r.sid);
+  TEST_ASSERT_EQUAL_HEX8(extra, r.extra);
+  assert_hex(state, r.state, r.state_len);
+}
+
+// Bodies from casambi-bt-hass#41 and #94; the expected fields are the rankjie fork's
+// _parseUnitStates output on the same bytes.
+void test_unit_state_optional_bytes() {
+  uint8_t blob[64];
+  std::vector<UnitReport> seen;
+  const auto keep = [&](const UnitReport &r) { seen.push_back(r); };
+  size_t len = unhex("011f0380040a00081f13800408081c", blob);
+  TEST_ASSERT_TRUE(parse_unit_states(blob, len, keep));
+  TEST_ASSERT_EQUAL_UINT(2, seen.size());
+  assert_report(seen[0], 1, 0x1f, 3, 0x80, 4, 0x0a, "00");
+  assert_report(seen[1], 8, 0x1f, 3, 0x80, 4, 0x08, "081c");
+  seen.clear();
+  len = unhex("011b130180ff00", blob);
+  TEST_ASSERT_TRUE(parse_unit_states(blob, len, keep));
+  TEST_ASSERT_EQUAL_UINT(1, seen.size());
+  assert_report(seen[0], 1, 0x1b, 3, -1, 1, 0x80, "ff00");
+  seen.clear();
+  len = unhex("0c0300c8", blob);
+  TEST_ASSERT_TRUE(parse_unit_states(blob, len, keep));
+  assert_report(seen[0], 12, 0x03, 0, -1, -1, 0xff, "c8");
+}
+
 void test_a_state_running_past_the_end_is_refused() {
   const uint8_t blob[] = {0x0c, 0x03, 0x00, 0xc8, 0x05, 0x03, 0x30, 0x01};  // second wants 4 bytes
   int emitted = 0;
@@ -301,6 +334,7 @@ int main() {
   RUN_TEST(test_data_packet_framing);
   RUN_TEST(test_the_packet_counter_reads_back);
   RUN_TEST(test_unit_states_match_the_library);
+  RUN_TEST(test_unit_state_optional_bytes);
   RUN_TEST(test_a_state_running_past_the_end_is_refused);
   RUN_TEST(test_short_bodies_emit_nothing);
   RUN_TEST(test_addresses_parse_in_either_form);

@@ -224,11 +224,17 @@ inline bool network_id_from(const uint8_t *md, size_t len, uint8_t id[6]) {
   return true;
 }
 
+// The optional bytes as the official Android app reads them (rankjie fork's _parseUnitStates);
+// casambi-bt steps over them.
 struct UnitReport {
   uint8_t id;
+  uint8_t flags;
   bool online;
   bool on;
   uint8_t priority;
+  int16_t con;    // -1: absent
+  int16_t sid;    // -1: absent
+  uint8_t extra;  // 0xFF when absent, as the app takes it
   const uint8_t *state;
   uint8_t state_len;
 };
@@ -244,19 +250,23 @@ bool parse_unit_states(const uint8_t *data, size_t len, Emit &&emit) {
   while (len >= 4 && pos <= len - 4) {
     UnitReport r{};
     r.id = data[pos];
-    const uint8_t flags = data[pos + 1];
+    r.flags = data[pos + 1];
     r.state_len = static_cast<uint8_t>(((data[pos + 2] >> 4) & 15) + 1);
     r.priority = data[pos + 2] & 15;
     pos += 3;
-    r.online = flags & 2;
-    r.on = flags & 1;
-    if (flags & 4) pos++;
-    if (flags & 8) pos++;
-    if (flags & 16) pos++;
+    r.online = r.flags & 2;
+    r.on = r.flags & 1;
+    size_t opt = pos;
+    if (r.flags & 4) pos++;
+    if (r.flags & 8) pos++;
+    if (r.flags & 16) pos++;
     if (pos + r.state_len > len) return false;
+    r.con = r.flags & 4 ? data[opt++] : -1;
+    r.sid = r.flags & 8 ? data[opt++] : -1;
+    r.extra = r.flags & 16 ? data[opt] : 0xFF;
     r.state = data + pos;
     pos += r.state_len;
-    pos += (flags >> 6) & 3;
+    pos += (r.flags >> 6) & 3;
     emit(r);
   }
   return true;

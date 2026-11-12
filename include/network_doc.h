@@ -99,9 +99,11 @@ inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
     if (t.controls == kMaxControls) return false;
     Control &ctl = t.control[t.controls++];
     const char *type = c["type"] | "";
-    ctl.type = strcasecmp(type, "dimmer") == 0  ? ControlType::Dimmer
-               : strcasecmp(type, "onoff") == 0 ? ControlType::OnOff
-                                                : ControlType::Other;
+    ctl.type = strcasecmp(type, "dimmer") == 0     ? ControlType::Dimmer
+               : strcasecmp(type, "onoff") == 0    ? ControlType::OnOff
+               : strcasecmp(type, "battery") == 0  ? ControlType::Battery
+               : strcasecmp(type, "overheat") == 0 ? ControlType::Overheat
+                                                   : ControlType::Other;
     ctl.offset = c["offset"] | 0;
     ctl.length = c["length"] | 0;
     ctl.def = c["default"] | 0;

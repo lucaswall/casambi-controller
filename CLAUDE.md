@@ -49,8 +49,8 @@ the command path end to end.
 1. **The MQTT topics and unique ids** in `include/topics.h`. Home Assistant keys every light,
    automation and dashboard on them. `test/test_topics/` pins them. New ones may be added.
 2. **The network document stays on the board.** Nothing serves it, logs it or publishes it: not
-   the page, not `/api/status`, not MQTT, not the console. Only the network's name, revision and
-   unit list may be shown.
+   the page, not `/api/status`, not MQTT, not the console. Only the network's name, revision, and
+   its unit list (with each unit's model and control layout) and scene list may be shown.
 
 ## Hardware
 

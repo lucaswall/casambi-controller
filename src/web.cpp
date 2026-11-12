@@ -42,6 +42,16 @@ const char *kind_name(LightKind k) {
   }
 }
 
+const char *control_name(ControlType t) {
+  switch (t) {
+    case ControlType::Dimmer: return "dimmer";
+    case ControlType::OnOff: return "onoff";
+    case ControlType::Battery: return "battery";
+    case ControlType::Overheat: return "overheat";
+    default: return "other";
+  }
+}
+
 constexpr size_t kChunkHead = 6;      // "%04x\r\n": leading zeros keep it one width
 constexpr size_t kChunkBody = 1400;   // about one TCP segment
 
@@ -87,6 +97,20 @@ void send_log(bool errors) {
   }
 }
 
+// Grown 31 bytes at a time, the String reallocates some two hundred times and truncates the
+// JSON when one fails; one allocation up front either fits or says so. A document that ran out of
+// memory while being built would serialise with entries missing.
+void send_json(const JsonDocument &doc) {
+  String body;
+  if (doc.overflowed() || !body.reserve(measureJson(doc) + 1)) {
+    server.send(503, "text/plain; charset=utf-8", "low memory\n");
+    return;
+  }
+  serializeJson(doc, body);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", body);
+}
+
 // A number, or null when there is none yet: the page shows a dash rather than a zero.
 void number_or_null(JsonVariant v, bool has, long long value) {
   if (has) {
@@ -124,6 +148,15 @@ void send_status() {
   } else {
     link["auth"] = nullptr;
   }
+  if (s.node_bytes) {
+    JsonObject node = link["node"].to<JsonObject>();
+    node["version"] = s.node_version;
+    node["mtu"] = s.node_mtu;
+    node["flags"] = s.node_flags;
+    node["bytes"] = s.node_bytes;
+  } else {
+    link["node"] = nullptr;
+  }
   link["kex_form"] = s.kex_form == KexForm::App ? "app" : "casambi-bt";
   link["kex_locked"] = s.kex_locked;
   if (s.burst_units >= 0) {
@@ -141,11 +174,16 @@ void send_status() {
   link["rolls"] = s.rolls;
   link["session_s"] = s.session_ms / 1000;
   link["valid_rx_age_s"] = s.valid_rx_age_ms / 1000;
+  link["longest_gap_ms"] = s.longest_gap_ms;
   link["longest_s"] = s.longest_session_ms / 1000;
   link["last_reconnect_ms"] = s.last_reconnect_ms;
   link["attempts"] = s.attempts;
   link["sessions"] = s.sessions;
   link["drops"] = s.drops;
+  link["drops_timeout"] = s.drops_timeout;
+  link["drops_closed"] = s.drops_closed;
+  link["drops_desync"] = s.drops_desync;
+  link["drops_other"] = s.drops_other;
   link["failures"] = s.failures;
   link["last_failure"] = s.last_failure;
   link["last_disconnect"] = s.last_disconnect;
@@ -155,7 +193,27 @@ void send_status() {
   link["packets_in"] = s.packets_in;
   link["packets_out"] = s.packets_out;
   link["bad_packets"] = s.bad_packets;
+  link["last_write_ms"] = s.last_write_ms;
+  link["max_write_ms"] = s.max_write_ms;
   link["switch_packets"] = s.switch_packets;
+  link["switch_frames"] = s.switch_frames;
+  link["switch_copies"] = s.switch_copies;
+  link["client_frames"] = s.client_frames;
+  if (s.config_bytes >= 0) {
+    JsonObject cfg = link["config"].to<JsonObject>();
+    cfg["bytes"] = s.config_bytes;
+    number_or_null(cfg["head"], s.config_bytes >= 2, s.config_head);
+  } else {
+    link["config"] = nullptr;
+  }
+  JsonObject confirm = link["confirm"].to<JsonObject>();
+  confirm["confirmed"] = s.confirm.confirmed;
+  confirm["unconfirmed"] = s.confirm.unconfirmed;
+  confirm["noop_reported"] = s.confirm.noop_reported;
+  confirm["noop_silent"] = s.confirm.noop_silent;
+  confirm["confirm_dropped"] = s.confirm.dropped;
+  confirm["last_latency_ms"] = s.confirm.last_latency_ms;
+  confirm["max_latency_ms"] = s.confirm.max_latency_ms;
   link["param_requests"] = s.param_requests;
   if (s.param_requests) {
     JsonObject r = link["param_request"].to<JsonObject>();
@@ -216,6 +274,7 @@ void send_status() {
         l["kind"] = kind_name(kind);
         l["reported"] = u.reported;
         l["online"] = u.online;
+        l["unconfirmed"] = u.unconfirmed;
         if (!t || kind == LightKind::None) continue;
         if (ch >= 0) {
           const Control *c = nth_control(*t, ControlType::Dimmer, static_cast<uint8_t>(ch));
@@ -252,21 +311,69 @@ void send_status() {
   dev["wifi"] = net::connected();
   dev["ip"] = net::ip();
   dev["wifi_rssi"] = net::rssi();
+  number_or_null(dev["wifi_channel"], net::connected(), WiFi.channel());
+  if (net::connected()) {
+    dev["bssid"] = WiFi.BSSIDstr();
+  } else {
+    dev["bssid"] = nullptr;
+  }
   dev["mqtt"] = ha_mqtt::state();
   const int64_t pub = ha_mqtt::publish_age_s();
   number_or_null(dev["mqtt_publish_age_s"], pub >= 0, pub);
   dev["mqtt_reconnects"] = ha_mqtt::reconnects();
 
-  // Grown 31 bytes at a time, the String reallocates some two hundred times and truncates the
-  // JSON when one fails; one allocation up front either fits or says so.
-  String body;
-  if (!body.reserve(measureJson(doc) + 1)) {
-    server.send(503, "text/plain; charset=utf-8", "low memory\n");
-    return;
+  send_json(doc);
+}
+
+// One entry per unit, lights or not, for the page's raw table while it is open: the live states,
+// names and public fixture layouts, never the network document.
+void send_units() {
+  JsonDocument doc;
+  JsonArray units = doc["units"].to<JsonArray>();
+  {
+    mesh::ModelLock hold;
+    const uint32_t now = millis();
+    for (uint8_t i = 0; i < g_network->nunits; i++) {
+      const Unit &u = g_network->units[i];
+      const FixtureType *t = g_network->type_of(u);
+      JsonObject o = units.add<JsonObject>();
+      o["id"] = u.device_id;
+      o["name"] = u.name;
+      o["model"] = t ? t->model : nullptr;
+      char layout[kMaxControls * 20] = "";
+      size_t used = 0;
+      for (uint8_t c = 0; t && c < t->controls && used < sizeof layout; c++) {
+        const Control &ctl = t->control[c];
+        used += snprintf(layout + used, sizeof layout - used, "%s%s@%u/%u", used ? " " : "", control_name(ctl.type),
+                         ctl.offset, ctl.length);
+      }
+      o["controls"] = layout;
+      o["reported"] = u.heard;
+      number_or_null(o["report_age_s"], u.heard, (now - u.reported_at) / 1000);
+      o["online"] = u.online;
+      number_or_null(o["flags"], u.heard, u.flags);
+      number_or_null(o["priority"], u.heard, u.priority);
+      number_or_null(o["con"], u.heard && u.con >= 0, u.con);
+      number_or_null(o["sid"], u.heard && u.sid >= 0, u.sid);
+      number_or_null(o["extra"], u.heard && (u.flags & 0x10), u.extra);
+      char state[2 * kMaxState + 1] = "";
+      const uint8_t len = t ? t->state_len : kMaxState;
+      for (uint8_t b = 0; b < len; b++) snprintf(state + 2 * b, 3, "%02x", u.raw[b]);
+      if (u.heard) {
+        o["state"] = state;
+      } else {
+        o["state"] = nullptr;
+      }
+      const int battery = t ? battery_raw(u, *t) : -1;
+      const int percent = battery >= 0 ? battery_percent(static_cast<uint32_t>(battery)) : -1;
+      number_or_null(o["battery_raw"], battery >= 0, battery);
+      number_or_null(o["battery"], percent >= 0, percent);
+      const int overheat = t ? overheat_raw(u, *t) : -1;
+      number_or_null(o["overheat"], overheat >= 0, overheat);
+      o["unconfirmed"] = u.unconfirmed;
+    }
   }
-  serializeJson(doc, body);
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", body);
+  send_json(doc);
 }
 
 // A scanner or a stale bookmark repeats itself every few seconds, and none of it is a fault of
@@ -419,6 +526,7 @@ void start() {
     server.send_P(200, "text/html; charset=utf-8", PAGE_HTML, sizeof PAGE_HTML - 1);
   });
   server.on("/api/status", HTTP_GET, send_status);
+  server.on("/api/units", HTTP_GET, send_units);
   server.on("/log", HTTP_GET, [] { send_log(false); });
   server.on("/errors", HTTP_GET, [] { send_log(true); });
   server.on("/api/light", HTTP_POST, light);
