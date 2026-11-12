@@ -107,6 +107,7 @@ std::atomic<bool> g_survey_active{false};
 std::atomic<bool> g_probe_waiting{false};
 std::atomic<bool> g_sessions{true};
 Radio g_radio{true, false, true};  // written by the web task only
+Controller g_controller{false, 250, true, 250, true};  // the in-force half written once, at Bluetooth's start
 ProbeResult g_probe;  // under g_stats_lock
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
@@ -2100,6 +2101,12 @@ void begin(Network *network, const uint8_t address[6]) {
   }
   logline("mesh", "Bluetooth started: heap %u -> %u, largest block %u", (unsigned)heap, (unsigned)ESP.getFreeHeap(),
           (unsigned)ESP.getMaxAllocHeap());
+  if (g_controller.hooked) {
+    logline("mesh", "controller: sleep clock accuracy %u ppm, channel assessment %s", g_controller.sca_ppm,
+            g_controller.chan_assess ? "on" : "off");
+  } else {
+    logerror("mesh", "controller settings not applied: this build's NimBLE has no hook (build again)");
+  }
   g_net = network;
   memcpy(g_address, address, 6);
   // Once: the network cannot change without a reboot, and the policy runs under g_stats_lock.
@@ -2195,6 +2202,51 @@ Probe probe_defaults() {
 }
 
 Radio radio() { return g_radio; }
+
+constexpr char kCtrlKey[] = "ctrl";  // {version, sca index, channel assessment}
+
+Controller controller() { return g_controller; }
+
+// From NimBLE-Arduino's init, just before the controller starts (nimble_cpp_controller_config).
+void configure_controller(esp_bt_controller_config_t *cfg) {
+  g_controller.hooked = true;
+  uint8_t b[3] = {};
+  size_t n = 0;
+  Preferences prefs;
+  if (prefs.begin(kPrefs, true)) {
+    n = prefs.getBytes(kCtrlKey, b, sizeof b);
+    prefs.end();
+  }
+  if (n == sizeof b && b[0] == 1) {
+    cfg->ble_sca = b[1];
+    cfg->ble_chan_ass_en = b[2];
+  }
+  g_controller.sca_ppm = cfg->ble_sca == ESP_BLE_SCA_500PPM ? 500 : 250;
+  g_controller.chan_assess = cfg->ble_chan_ass_en != 0;
+  g_controller.next_sca_ppm = g_controller.sca_ppm;
+  g_controller.next_chan_assess = g_controller.chan_assess;
+}
+
+bool set_controller(uint16_t sca_ppm, bool chan_assess, char *why, size_t cap) {
+  if (sca_ppm != 500 && sca_ppm != 250) {
+    snprintf(why, cap, "sca must be 500 or 250 ppm");
+    return false;
+  }
+  const uint8_t b[3] = {1, static_cast<uint8_t>(sca_ppm == 500 ? ESP_BLE_SCA_500PPM : ESP_BLE_SCA_250PPM),
+                        static_cast<uint8_t>(chan_assess)};
+  Preferences prefs;
+  const bool ok = prefs.begin(kPrefs, false) && prefs.putBytes(kCtrlKey, b, sizeof b) == sizeof b;
+  prefs.end();
+  if (!ok) {
+    snprintf(why, cap, "could not write NVS");
+    return false;
+  }
+  g_controller.next_sca_ppm = sca_ppm;
+  g_controller.next_chan_assess = chan_assess;
+  logline("mesh", "controller for the next boot: sleep clock accuracy %u ppm, channel assessment %s", sca_ppm,
+          chan_assess ? "on" : "off");
+  return true;
+}
 
 int8_t level_dbm(esp_ble_power_type_t type) {
   const esp_power_level_t l = esp_ble_tx_power_get(type);
@@ -2375,3 +2427,9 @@ ModelLock::ModelLock() { g_model.lock(); }
 ModelLock::~ModelLock() { g_model.unlock(); }
 
 }  // namespace casambi::mesh
+
+// NimBLE-Arduino calls this just before it starts the controller; tools/nimble_controller_hook.py
+// adds the call and a weak empty default.
+extern "C" void nimble_cpp_controller_config(esp_bt_controller_config_t *cfg) {
+  casambi::mesh::configure_controller(cfg);
+}

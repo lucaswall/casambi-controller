@@ -168,6 +168,17 @@ struct Radio {
 struct TxPower {
   int8_t default_dbm, adv_dbm, scan_dbm, conn0_dbm;  // -128: could not be read
 };
+// The controller's own settings, read when Bluetooth starts: changed for the next boot only.
+struct Controller {
+  bool hooked;           // the build's NimBLE hook ran (tools/nimble_controller_hook.py)
+  uint16_t sca_ppm;      // sleep clock accuracy a connection request declares: 500 or 250 (default)
+  bool chan_assess;      // the controller drops channels it assesses as poor (default on)
+  uint16_t next_sca_ppm;  // what the next boot will use
+  bool next_chan_assess;
+};
+Controller controller();
+// Saved for the next boot. False: not saved; why says why.
+bool set_controller(uint16_t sca_ppm, bool chan_assess, char *why, size_t cap);
 Radio radio();
 TxPower tx_power();
 // False: a controller call failed; why says which. The settings that did apply stay applied.

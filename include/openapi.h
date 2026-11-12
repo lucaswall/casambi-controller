@@ -828,6 +828,26 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
        ]
       },
       "description": "0: end the session up and dial none, so probes run at once; 1 by default"
+     },
+     {
+      "name": "sca",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [250, 500]
+      },
+      "description": "The sleep clock accuracy, in ppm, the controller declares in its connection requests (phones declare 251-500); 250 by default. Saved, applied from the next boot"
+     },
+     {
+      "name": "chan_assess",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [0, 1]
+      },
+      "description": "The controller's channel assessment, which drops channels it judges poor from the map; 1 by default. Saved, applied from the next boot"
      }
     ],
     "responses": {

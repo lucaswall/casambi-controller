@@ -381,6 +381,12 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       number_or_null(o["tx_adv_dbm"], tx.adv_dbm != -128, tx.adv_dbm);
       number_or_null(o["tx_scan_dbm"], tx.scan_dbm != -128, tx.scan_dbm);
       number_or_null(o["tx_conn0_dbm"], tx.conn0_dbm != -128, tx.conn0_dbm);
+      const mesh::Controller c = mesh::controller();
+      o["controller_hooked"] = c.hooked;
+      o["sca_ppm"] = c.sca_ppm;
+      o["chan_assess"] = c.chan_assess;
+      o["next_sca_ppm"] = c.next_sca_ppm;
+      o["next_chan_assess"] = c.next_chan_assess;
     }
     static mesh::ProbeResult pr;  // static and not const: the address is serialised after this returns
     pr = mesh::probe_result();
@@ -1382,6 +1388,21 @@ void set_radio() {
   char why[96] = "";
   if (!mesh::set_radio(r, why, sizeof why)) {
     reply_json(503, false, nullptr, why);
+    return;
+  }
+  if (server.hasArg("sca") || server.hasArg("chan_assess")) {
+    const mesh::Controller c = mesh::controller();
+    long sca = c.next_sca_ppm, chan = c.next_chan_assess;
+    if ((server.hasArg("sca") && !arg_int("sca", 250, 500, sca)) ||
+        (server.hasArg("chan_assess") && !arg_int("chan_assess", 0, 1, chan))) {
+      reply_json(400, false, nullptr, "sca 500 or 250, chan_assess 0 or 1, please");
+      return;
+    }
+    if (!mesh::set_controller(static_cast<uint16_t>(sca), chan == 1, why, sizeof why)) {
+      reply_json(400, false, nullptr, why);
+      return;
+    }
+    reply_json(200, true, "set", "the controller settings apply from the next boot: POST /api/reboot");
     return;
   }
   reply_json(200, true, "set", "read link.radio in /api/status");

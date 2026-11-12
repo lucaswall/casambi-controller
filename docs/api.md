@@ -177,6 +177,13 @@ network), and `sessions=0` ends the session and dials none, so
 probes run at once (set it back to 1 after). `link.radio` shows the settings and the controller's
 TX power levels.
 
+Two controller settings are read only when Bluetooth starts, so they are saved and apply from the
+next boot (`POST /api/reboot`): `sca=500|250`, the sleep clock accuracy the board declares in its
+connection requests (phones declare 251-500 ppm; this build's default is 250), and
+`chan_assess=0|1`, the controller's channel assessment. `link.radio` shows the values in force
+(`sca_ppm`, `chan_assess`), the next boot's, and `controller_hooked`, false if the build's NimBLE
+lacks the hook that applies them (`tools/nimble_controller_hook.py`; build again).
+
 ### Did the light change?
 
 `sent` means the command was handed to the radio task while the link was up, not that the light
