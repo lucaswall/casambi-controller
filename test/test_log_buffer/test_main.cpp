@@ -118,6 +118,61 @@ static void error_ring_has_its_own_depth(void) {
   TEST_ASSERT_EQUAL_UINT8(ERROR_LINES, errors.count());
 }
 
+// The API's since= reads only what is new: every line, and every repeat, gets a larger seq.
+static void every_line_and_repeat_gets_a_larger_seq(void) {
+  LogBuffer log;
+  LogView v;
+  log.push(0, "a");
+  log.push(0, "b");
+  TEST_ASSERT_TRUE(log.view(0, v));
+  TEST_ASSERT_EQUAL_UINT32(1, v.seq);
+  TEST_ASSERT_EQUAL_STRING("a", v.message);
+  TEST_ASSERT_TRUE(log.view(1, v));
+  TEST_ASSERT_EQUAL_UINT32(2, v.seq);
+  log.push(5, "b");
+  TEST_ASSERT_TRUE(log.view(1, v));
+  TEST_ASSERT_EQUAL_UINT32(3, v.seq);
+  TEST_ASSERT_EQUAL_UINT16(2, v.repeats);
+  TEST_ASSERT_EQUAL_UINT32(5, v.seconds);
+  TEST_ASSERT_EQUAL_UINT32(3, log.last_seq());
+  TEST_ASSERT_FALSE(log.view(2, v));
+}
+
+// A reader below evicted_seq() has missed lines; one at or above it has not.
+static void eviction_is_reported_by_seq(void) {
+  ErrorBuffer ring;
+  char line[16];
+  TEST_ASSERT_EQUAL_UINT32(0, ring.evicted_seq());
+  for (uint16_t i = 0; i < ERROR_LINES; i++) {
+    snprintf(line, sizeof(line), "f%u", i);
+    ring.push(i, line);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, ring.evicted_seq());
+  ring.push(99, "one more");
+  TEST_ASSERT_EQUAL_UINT32(1, ring.evicted_seq());
+  LogView v;
+  TEST_ASSERT_TRUE(ring.view(0, v));
+  TEST_ASSERT_EQUAL_UINT32(2, v.seq);
+}
+
+// Stepping by seq: a repeat that moved its line forward is read again, with its new count.
+static void after_steps_through_by_seq(void) {
+  LogBuffer log;
+  LogView v;
+  log.push(0, "a");
+  log.push(1, "b");
+  TEST_ASSERT_TRUE(log.after(0, v));
+  TEST_ASSERT_EQUAL_STRING("a", v.message);
+  TEST_ASSERT_TRUE(log.after(v.seq, v));
+  TEST_ASSERT_EQUAL_STRING("b", v.message);
+  const uint32_t read = v.seq;
+  TEST_ASSERT_FALSE(log.after(read, v));
+  log.push(2, "b");
+  TEST_ASSERT_TRUE(log.after(read, v));
+  TEST_ASSERT_EQUAL_STRING("b", v.message);
+  TEST_ASSERT_EQUAL_UINT16(2, v.repeats);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(keeps_insertion_order);
@@ -131,5 +186,8 @@ int main(int, char **) {
   RUN_TEST(the_repeat_counter_saturates);
   RUN_TEST(out_of_range_is_empty);
   RUN_TEST(error_ring_has_its_own_depth);
+  RUN_TEST(every_line_and_repeat_gets_a_larger_seq);
+  RUN_TEST(eviction_is_reported_by_seq);
+  RUN_TEST(after_steps_through_by_seq);
   return UNITY_END();
 }

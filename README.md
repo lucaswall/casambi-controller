@@ -25,6 +25,10 @@ appears in Home Assistant through MQTT discovery.
   Casambi cloud and stored in flash; after that only WiFi and Bluetooth.
 - **A page for a phone** at `http://casambi-controller.local/`: the link, every light with its
   controls, groups, scenes, what the radio hears, the log. OTA updates, serial-free.
+- **An API for scripts and agents** ([docs/api.md](docs/api.md)), described by the board itself at
+  `/openapi.json`: the full state, a debug document with the last crash's backtrace, a log that can
+  be followed, a ticket for every command that ends confirmed by the light's own report or says
+  why not, and a clean reboot.
 
 ## Setup
 

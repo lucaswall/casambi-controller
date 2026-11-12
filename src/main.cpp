@@ -23,6 +23,7 @@
 #include "mesh.h"
 #include "net.h"
 #include "network_doc.h"
+#include "restart.h"
 #include "secrets.h"
 #include "store.h"
 #include "timing.h"
@@ -77,6 +78,24 @@ static const char *reset_reason() {
     case ESP_RST_SDIO:      return "sdio";
     default:                return "unknown";
   }
+}
+
+// The Bluetooth session is ended first, so the unit frees its slot now rather than after a
+// supervision timeout. hang_up() waits at most the longest supervision timeout plus a second.
+static constexpr uint32_t kHangUpWaitMs = 8000;
+// Long enough for the API's reply to leave before the radio goes.
+static constexpr uint32_t kRebootDelayMs = 500;
+static bool reboot_asked = false;
+static uint32_t reboot_asked_at = 0;
+
+[[noreturn]] static void reboot_cleanly(const char *why) {
+  mesh::pause();
+  const uint32_t start = millis();
+  while (mesh::started() && mesh::stats().phase != mesh::Phase::Paused && !elapsed(millis(), start, kHangUpWaitMs)) {
+    mesh::loop_beat();
+    delay(20);
+  }
+  restart::now(why);
 }
 
 static const char *cloud_status() { return cloud_text; }
@@ -160,8 +179,7 @@ static void check_cloud() {
     }
     retract_gone(doc);
     logline("cloud", "the network changed; rebooting to load it");
-    delay(500);
-    ESP.restart();
+    reboot_cleanly("the network changed in the cloud");
   }
   // From RAM, not from flash: a flash that would not take it need not keep the mesh from starting.
   network_loaded = use_network(doc);
@@ -214,6 +232,24 @@ static void ota_starting() {
   mesh::pause();
 }
 
+// Asked for over the web API. An image still on probation is kept first when it would be kept
+// anyway but for its 60 s: whoever asked expects this image back, and it is answering requests.
+static const char *ask_reboot() {
+  reboot_asked = true;
+  reboot_asked_at = millis();
+  if (image_kept || (p256_ok && net::ota_ready())) return "rebooting into this image";
+  return "rebooting; this image has not passed its checks, so the previous one comes back";
+}
+
+static void reboot_if_asked() {
+  if (!reboot_asked || !elapsed(millis(), reboot_asked_at, kRebootDelayMs)) return;
+  if (!image_kept && p256_ok && net::ota_ready()) keep_running_image("a reboot was asked for");
+  logline("boot", "rebooting: asked for over the web API");
+  reboot_cleanly("asked for over the web API");
+}
+
+static web::BootFacts boot_facts() { return {p256_ok, image_kept, network_loaded, address_ok}; }
+
 static void led() {
   const uint32_t now = millis();
   if (mesh::ready()) {
@@ -226,14 +262,16 @@ static void led() {
 }
 
 void setup() {
+  restart::begin();
   Serial.begin(115200);
   pinMode(kLed, OUTPUT);
   digitalWrite(kLed, LOW);
   Serial.println();
   Serial.println(F("=== casambi-controller ==="));
   logline("boot", "build %s, host %s", build_stamp(), kHostname);
-  logline("boot", "%s rev %d, flash %u, heap %u, reset reason: %s", ESP.getChipModel(), ESP.getChipRevision(),
-          (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(), reset_reason());
+  logline("boot", "%s rev %d, flash %u, heap %u, reset reason: %s%s%s%s, boot %u since power-on", ESP.getChipModel(),
+          ESP.getChipRevision(), (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(), reset_reason(),
+          *restart::cause() ? " (" : "", restart::cause(), *restart::cause() ? ")" : "", (unsigned)restart::boots());
   p256_ok = ecdh::self_test();
   if (p256_ok) {
     logline("boot", "P-256 self-test passed");
@@ -252,7 +290,8 @@ void setup() {
   }
 
   net::begin(kHostname, WIFI_SSID, WIFI_PASSWORD, OTA_PASSWORD, ota_starting);
-  web::begin(kHostname, build_stamp(), &network, {reset_reason, cloud_status, cloud_age_s, refresh_network});
+  web::begin(kHostname, build_stamp(), &network,
+             {reset_reason, cloud_status, cloud_age_s, refresh_network, ask_reboot, boot_facts});
   ha_mqtt::begin(MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD, build_stamp(), kHostname, &network);
   start_mesh();
 }
@@ -265,12 +304,12 @@ void loop() {
   refresh_on_refusal();
   check_cloud();
   keep_image();
+  reboot_if_asked();
   led();
   const uint32_t stuck = mesh::heartbeat_age_ms();
   // Signed: a beat newer than the clock read is a negative age, not a stuck task.
   if (mesh::started() && static_cast<int32_t>(stuck) > static_cast<int32_t>(kMeshStuckMs)) {
     logerror("boot", "the mesh task has not run for %us; restarting", (unsigned)(stuck / 1000));
-    delay(500);
-    ESP.restart();
+    restart::now("the mesh task stalled");
   }
 }

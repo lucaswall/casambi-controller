@@ -223,6 +223,62 @@ void test_a_whole_house_burst_fits() {
   TEST_ASSERT_EQUAL_UINT32(0, q.dropped());
 }
 
+// What the agent API's command journal is told when a command leaves unsent.
+static Gone g_why[8];
+static uint32_t g_ticket[8];
+static uint8_t g_gone = 0;
+static void note_gone(const Command &c, Gone why) {
+  if (g_gone < 8) {
+    g_why[g_gone] = why;
+    g_ticket[g_gone] = c.ticket;
+  }
+  g_gone++;
+}
+
+static Command ticketed(Command c, uint32_t ticket) {
+  c.ticket = ticket;
+  return c;
+}
+
+void test_the_observer_hears_a_superseded_command() {
+  g_gone = 0;
+  PendingCommands q;
+  q.observe(note_gone);
+  push(q, ticketed(light(1, -1, true, 0), 11));
+  push(q, ticketed(light(1, -1, false, 10), 12));
+  TEST_ASSERT_EQUAL_UINT8(1, g_gone);
+  TEST_ASSERT_EQUAL(Gone::Superseded, g_why[0]);
+  TEST_ASSERT_EQUAL_UINT32(11, g_ticket[0]);
+}
+
+void test_the_observer_hears_a_member_a_group_command_covers() {
+  g_gone = 0;
+  PendingCommands q;
+  q.observe(note_gone);
+  push(q, ticketed(light(2, -1, true, 0), 21));
+  q.push(ticketed(group(1, false, 5), 22), unit_1_or_2);
+  TEST_ASSERT_EQUAL_UINT8(1, g_gone);
+  TEST_ASSERT_EQUAL(Gone::Superseded, g_why[0]);
+  TEST_ASSERT_EQUAL_UINT32(21, g_ticket[0]);
+}
+
+void test_the_observer_hears_an_expired_and_an_overflowed_command() {
+  g_gone = 0;
+  PendingCommands q;
+  q.observe(note_gone);
+  push(q, ticketed(scene(1, 0), 31));
+  Command out;
+  TEST_ASSERT_FALSE(q.pop(kPendingMaxAgeMs + 1, kPendingMaxAgeMs + 1, out));
+  TEST_ASSERT_EQUAL_UINT8(1, g_gone);
+  TEST_ASSERT_EQUAL(Gone::Expired, g_why[0]);
+  TEST_ASSERT_EQUAL_UINT32(31, g_ticket[0]);
+  g_gone = 0;
+  for (uint8_t i = 0; i <= kPendingCommands; i++) push(q, ticketed(scene(1, 100), 100u + i));
+  TEST_ASSERT_EQUAL_UINT8(1, g_gone);
+  TEST_ASSERT_EQUAL(Gone::Overflow, g_why[0]);
+  TEST_ASSERT_EQUAL_UINT32(100, g_ticket[0]);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_arrival_order_is_kept);
@@ -240,5 +296,8 @@ int main() {
   RUN_TEST(test_ages_survive_the_millis_rollover);
   RUN_TEST(test_full_queue_drops_the_oldest_and_counts_it);
   RUN_TEST(test_a_whole_house_burst_fits);
+  RUN_TEST(test_the_observer_hears_a_superseded_command);
+  RUN_TEST(test_the_observer_hears_a_member_a_group_command_covers);
+  RUN_TEST(test_the_observer_hears_an_expired_and_an_overflowed_command);
   return UNITY_END();
 }

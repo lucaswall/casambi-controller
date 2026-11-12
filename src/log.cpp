@@ -5,6 +5,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 #include "log_buffer.h"
@@ -49,20 +50,26 @@ void logerror(const char *tag, const char *fmt, ...) {
   va_end(ap);
 }
 
-uint8_t log_count(bool errors) {
+bool log_after(bool errors, uint32_t since, LogLine &out) {
   std::lock_guard<std::mutex> hold(g_lock);
-  return errors ? faults.count() : lines.count();
+  LogView v;
+  if (!(errors ? faults.after(since, v) : lines.after(since, v))) return false;
+  out.seq = v.seq;
+  out.seconds = v.seconds;
+  out.repeats = v.repeats;
+  strncpy(out.text, v.message, sizeof out.text - 1);
+  out.text[sizeof out.text - 1] = '\0';
+  return true;
 }
 
-bool log_render(bool errors, uint8_t index, char *out, size_t len) {
+uint32_t log_last_seq(bool errors) {
   std::lock_guard<std::mutex> hold(g_lock);
-  if (index >= (errors ? faults.count() : lines.count())) return false;
-  if (errors) {
-    faults.render(index, out, len);
-  } else {
-    lines.render(index, out, len);
-  }
-  return true;
+  return errors ? faults.last_seq() : lines.last_seq();
+}
+
+uint32_t log_evicted_seq(bool errors) {
+  std::lock_guard<std::mutex> hold(g_lock);
+  return errors ? faults.evicted_seq() : lines.evicted_seq();
 }
 
 uint32_t errors_logged() {

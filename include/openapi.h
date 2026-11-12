@@ -1,0 +1,812 @@
+#pragma once
+// GET /openapi.json: the API described for agents and tools. Kept beside include/api_routes.h; the
+// desktop test test_api holds both and src/web.cpp to the same routes. docs/api.md explains it.
+
+#ifndef PROGMEM
+#define PROGMEM
+#endif
+
+namespace casambi::web {
+
+static const char OPENAPI_JSON[] PROGMEM = R"JSON({
+ "openapi": "3.0.3",
+ "info": {
+  "title": "casambi-controller",
+  "version": "1",
+  "description": "An ESP32 that holds a Bluetooth session with a Casambi Evolution network. Everything is on the local network, with no authentication; requests must name the board by its own .local name or IP address (Host check), and a browser POST must come from the same origin. Actions reply with a ticket; read GET /api/commands?ticket=N until its outcome is final to know whether the light really changed. docs/api.md in the repository has the full reference."
+ },
+ "paths": {
+  "/api": {
+   "get": {
+    "summary": "Short index: this spec's location and every endpoint",
+    "responses": {
+     "200": {
+      "description": "Index",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/openapi.json": {
+   "get": {
+    "summary": "This document",
+    "responses": {
+     "200": {
+      "description": "OpenAPI 3.0",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/status": {
+   "get": {
+    "summary": "Live state: the link (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), what the radio hears, the network, every light, group and scene, and the device",
+    "description": "Top-level objects: link, heard[], network, lights[], groups[], scenes[], device. Numbers that do not exist yet are null, not 0. link.phase is one of idle, scanning, connecting, handshake, reading the state burst, ready, waiting to retry, paused; commands go out only in ready (link.ready).",
+    "responses": {
+     "200": {
+      "description": "Status",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Status"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Not enough memory to build the reply; try again"
+     }
+    }
+   }
+  },
+  "/api/units": {
+   "get": {
+    "summary": "Every unit, light or not: raw state bytes, flags, priority, battery, overheat, report age, control layout",
+    "responses": {
+     "200": {
+      "description": "Units",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "units": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Not enough memory; try again"
+     }
+    }
+   }
+  },
+  "/api/network": {
+   "get": {
+    "summary": "The network's structure from its stored document, never its keys: units with their fixture and controls, groups with their members, scenes",
+    "responses": {
+     "200": {
+      "description": "Network",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Not enough memory; try again"
+     }
+    }
+   }
+  },
+  "/api/commands": {
+   "get": {
+    "summary": "Recent commands and what became of each, oldest first; or one by ticket",
+    "parameters": [
+     {
+      "name": "ticket",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "description": "One command; 404 once it has left the journal (the last 32 are kept)"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "With ticket: one Command; without: {commands: Command[]}",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/Command"
+          },
+          {
+           "type": "object",
+           "properties": {
+            "commands": {
+             "type": "array",
+             "items": {
+              "$ref": "#/components/schemas/Command"
+             }
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such ticket in the journal",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/log": {
+   "get": {
+    "summary": "Console lines as JSON, each with a sequence number; since= returns only newer ones, so a caller can follow the log",
+    "parameters": [
+     {
+      "name": "errors",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [
+        0,
+        1
+       ]
+      },
+      "description": "1: the fault ring (16 lines no routine line can evict) instead of the log (64 lines)"
+     },
+     {
+      "name": "since",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "description": "Only lines with a larger seq. A collapsed repeat moves its line to a new seq."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Lines",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Log"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/debug": {
+   "get": {
+    "summary": "Everything in one document, streamed: device (chip, memory, tasks, partitions, OTA image state, filesystem, WiFi, time, restart cause, last crash), settings, status, units, network, commands, log and errors. Never keys or passwords.",
+    "responses": {
+     "200": {
+      "description": "Debug dump",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/log": {
+   "get": {
+    "summary": "The log as plain text, oldest first",
+    "responses": {
+     "200": {
+      "description": "Text",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/errors": {
+   "get": {
+    "summary": "The fault ring as plain text, oldest first",
+    "responses": {
+     "200": {
+      "description": "Text",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/light": {
+   "post": {
+    "summary": "Switch or dim one light, or one channel of a multi-channel unit",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 255
+      },
+      "description": "Unit id (lights[].id)"
+     },
+     {
+      "name": "state",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "on",
+        "off"
+       ]
+      }
+     },
+     {
+      "name": "brightness",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 255
+      }
+     },
+     {
+      "name": "ch",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": -1,
+       "maximum": 7
+      },
+      "description": "Channel of a multi-channel unit (lights[].channel); -1 or absent: the whole unit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Taken"
+     },
+     "202": {
+      "$ref": "#/components/responses/Held"
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
+     },
+     "404": {
+      "$ref": "#/components/responses/Unknown"
+     },
+     "503": {
+      "$ref": "#/components/responses/Refused"
+     }
+    }
+   }
+  },
+  "/api/group": {
+   "post": {
+    "summary": "Switch or dim a Casambi group, or every light (id=all), with one mesh operation; members that do not show the state get their own command",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Group id 1-255 (groups[].id) or all"
+     },
+     {
+      "name": "state",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "on",
+        "off"
+       ]
+      }
+     },
+     {
+      "name": "brightness",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 255
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Taken"
+     },
+     "202": {
+      "$ref": "#/components/responses/Held"
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
+     },
+     "404": {
+      "$ref": "#/components/responses/Unknown"
+     },
+     "503": {
+      "$ref": "#/components/responses/Refused"
+     }
+    }
+   }
+  },
+  "/api/scene": {
+   "post": {
+    "summary": "Recall a scene. Scenes have no state report to check, so a scene's ticket ends as sent.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 255
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Taken"
+     },
+     "202": {
+      "$ref": "#/components/responses/Held"
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
+     },
+     "404": {
+      "$ref": "#/components/responses/Unknown"
+     },
+     "503": {
+      "$ref": "#/components/responses/Refused"
+     }
+    }
+   }
+  },
+  "/api/reconnect": {
+   "post": {
+    "summary": "End the Bluetooth session and start over",
+    "responses": {
+     "202": {
+      "description": "Reconnecting",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/connect": {
+   "post": {
+    "summary": "End the session and dial a given unit's own address once, or the network address",
+    "parameters": [
+     {
+      "name": "via",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "A unit id heard as a node of this network (heard[].unit), or network"
+     }
+    ],
+    "responses": {
+     "202": {
+      "description": "Connecting",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not heard",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/survey": {
+   "post": {
+    "summary": "Listen for every advertiser for a few seconds, beside the session or on the next attempt; read the result in /api/status heard[]",
+    "responses": {
+     "202": {
+      "description": "Listening",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/refresh": {
+   "post": {
+    "summary": "Fetch the network document from the Casambi cloud now. A changed network reboots the board to load it.",
+    "responses": {
+     "202": {
+      "description": "Fetching",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/reboot": {
+   "post": {
+    "summary": "Reboot the board half a second after replying. The Bluetooth session is ended cleanly first so the unit frees its slot; an OTA image still on probation is kept first when it passed its checks. device.restart_cause then reads 'asked for over the web API'.",
+    "responses": {
+     "202": {
+      "description": "Rebooting",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "responses": {
+   "Taken": {
+    "description": "The link is up and the command was taken; follow its ticket",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Reply"
+      }
+     }
+    }
+   },
+   "Held": {
+    "description": "The link is down or settling; held for 15 s at most and sent if it is back by then; follow its ticket",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Reply"
+      }
+     }
+    }
+   },
+   "Bad": {
+    "description": "A parameter is missing or out of range",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "Unknown": {
+    "description": "No such light, group or scene in this network",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "Refused": {
+    "description": "Not taken: no network loaded yet, or the hand-off queue was full",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "Reply": {
+    "type": "object",
+    "properties": {
+     "ok": {
+      "type": "boolean"
+     },
+     "ticket": {
+      "type": "integer",
+      "nullable": true,
+      "description": "Read GET /api/commands?ticket=N"
+     },
+     "state": {
+      "type": "string",
+      "description": "sent, held, settling, reconnecting, connecting, listening, fetching, rebooting"
+     },
+     "message": {
+      "type": "string"
+     }
+    }
+   },
+   "Error": {
+    "type": "object",
+    "properties": {
+     "ok": {
+      "type": "boolean",
+      "enum": [
+       false
+      ]
+     },
+     "error": {
+      "type": "string"
+     },
+     "ticket": {
+      "type": "integer",
+      "nullable": true
+     }
+    }
+   },
+   "Command": {
+    "type": "object",
+    "properties": {
+     "ticket": {
+      "type": "integer"
+     },
+     "parent": {
+      "type": "integer",
+      "nullable": true,
+      "description": "The group command this member's own command came from"
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "web",
+       "mqtt",
+       "fallback"
+      ]
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "light",
+       "scene",
+       "group",
+       "all"
+      ]
+     },
+     "id": {
+      "type": "integer"
+     },
+     "channel": {
+      "type": "integer"
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "on",
+       "off"
+      ],
+      "nullable": true
+     },
+     "brightness": {
+      "type": "integer",
+      "nullable": true
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "held",
+       "awaiting",
+       "confirmed",
+       "partial",
+       "unconfirmed",
+       "already",
+       "sent",
+       "superseded",
+       "replaced",
+       "expired",
+       "overflow",
+       "session_ended",
+       "invalid",
+       "refused"
+      ]
+     },
+     "final": {
+      "type": "boolean",
+      "description": "The outcome will not change"
+     },
+     "writes": {
+      "type": "integer"
+     },
+     "failed_writes": {
+      "type": "integer"
+     },
+     "tracked": {
+      "type": "integer",
+      "description": "Units checked against their state reports"
+     },
+     "reached": {
+      "type": "integer",
+      "description": "Of those, units that reported the commanded state"
+     },
+     "children": {
+      "type": "integer",
+      "description": "Group members sent their own command"
+     },
+     "age_ms": {
+      "type": "integer",
+      "description": "Since it arrived"
+     },
+     "sent_after_ms": {
+      "type": "integer",
+      "nullable": true,
+      "description": "From arrival to the first write"
+     },
+     "done_after_ms": {
+      "type": "integer",
+      "nullable": true,
+      "description": "From arrival to its final outcome"
+     },
+     "latency_ms": {
+      "type": "integer",
+      "nullable": true,
+      "description": "From the write to the confirming report"
+     }
+    }
+   },
+   "Log": {
+    "type": "object",
+    "properties": {
+     "next": {
+      "type": "integer",
+      "description": "Pass as since= on the next call"
+     },
+     "gap": {
+      "type": "boolean",
+      "description": "Lines after since= were evicted before this call"
+     },
+     "lines": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "seq": {
+         "type": "integer"
+        },
+        "uptime_s": {
+         "type": "integer"
+        },
+        "repeats": {
+         "type": "integer"
+        },
+        "text": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "restarted": {
+      "type": "boolean",
+      "description": "since= was past every line: the board rebooted after that call, and the lines start over from the oldest held"
+     }
+    }
+   },
+   "Status": {
+    "type": "object",
+    "properties": {
+     "link": {
+      "type": "object"
+     },
+     "heard": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "network": {
+      "type": "object"
+     },
+     "lights": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "groups": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "scenes": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "device": {
+      "type": "object"
+     }
+    }
+   }
+  }
+ }
+})JSON";
+
+}  // namespace casambi::web

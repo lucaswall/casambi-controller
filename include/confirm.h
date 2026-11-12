@@ -63,6 +63,11 @@ struct ConfirmCounts {
   uint32_t max_latency_ms;
 };
 
+// What became of an entry, beyond what the callbacks below are handed: every unit it awaited showed
+// the state (with the latency of the last), or a newer command took over all of its units.
+enum class Settled : uint8_t { Confirmed, Replaced };
+using SettledFn = void (*)(const Sent &, Settled, uint32_t latency_ms);
+
 class Confirmations {
  public:
   // A newer command for a unit replaces what an older one awaited from it: the unit can go
@@ -79,6 +84,7 @@ class Confirmations {
       if (slots_[i].expect | slots_[i].noop) {
         i++;
       } else {
+        tell(slots_[i], Settled::Replaced, 0);
         remove(i);
       }
     }
@@ -120,7 +126,10 @@ class Confirmations {
         if ((s.expect & bit) && matches(s.what)) {
           s.expect &= ~bit;
           latency = static_cast<int32_t>(at - s.sent_at);
-          if (!s.expect) confirmed(static_cast<uint32_t>(latency));
+          if (!s.expect) {
+            confirmed(static_cast<uint32_t>(latency));
+            tell(s, Settled::Confirmed, static_cast<uint32_t>(latency));
+          }
         }
       }
       if (s.expect | s.noop) {
@@ -160,7 +169,13 @@ class Confirmations {
   uint8_t count() const { return count_; }
   const ConfirmCounts &counts() const { return counts_; }
 
+  void observe(SettledFn fn) { settled_ = fn; }
+
  private:
+  void tell(const Sent &s, Settled how, uint32_t latency) const {
+    if (settled_) settled_(s, how, latency);
+  }
+
   static uint32_t popcount(uint64_t v) { return static_cast<uint32_t>(__builtin_popcountll(v)); }
 
   template <class Fn>
@@ -190,6 +205,7 @@ class Confirmations {
   Sent slots_[kConfirmSlots] = {};
   uint8_t count_ = 0;
   ConfirmCounts counts_ = {};
+  SettledFn settled_ = nullptr;
 };
 
 }  // namespace casambi

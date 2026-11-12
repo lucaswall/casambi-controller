@@ -10,6 +10,14 @@
 
 namespace casambi {
 
+// One held line, for the API's JSON log: message points into the ring, so copy it under the lock.
+struct LogView {
+  uint32_t seq;      // grows with every new line, and moves a collapsed line forward when it repeats
+  uint32_t seconds;  // uptime when it last happened
+  uint16_t repeats;
+  const char *message;
+};
+
 constexpr uint8_t LOG_LINES = 64;
 constexpr uint8_t ERROR_LINES = 16;
 // Every line the firmware formats has to fit, the link status line included; longer lines
@@ -29,10 +37,13 @@ class LogRing {
       if (strncmp(last.message, message, LOG_LINE_LEN - 1) == 0) {
         last.seconds = uptime_s;  // when it last happened beats when it started
         if (last.repeats < 0xFFFF) last.repeats++;
+        last.seq = ++seq_;  // news to a reader following the log with since=
         return;
       }
     }
     Slot &slot = slots_[head_];
+    if (count_ == Lines && slot.seq > evicted_) evicted_ = slot.seq;
+    slot.seq = ++seq_;
     strncpy(slot.message, message, LOG_LINE_LEN - 1);
     slot.message[LOG_LINE_LEN - 1] = '\0';
     slot.seconds = uptime_s;
@@ -42,6 +53,30 @@ class LogRing {
   }
 
   uint8_t count() const { return count_; }
+  uint32_t last_seq() const { return seq_; }
+  // The newest seq that has left the ring: a reader whose since= is below it missed lines.
+  uint32_t evicted_seq() const { return evicted_; }
+
+  // The oldest line held with a seq above since: a reader steps through the ring by seq, so lines
+  // arriving meanwhile, which shift every index, are neither skipped nor read twice.
+  bool after(uint32_t since, LogView &out) const {
+    for (uint8_t i = 0; i < count_; i++) {
+      const Slot &slot = at(i);
+      if (slot.seq > since) {
+        out = {slot.seq, slot.seconds, slot.repeats, slot.message};
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Index 0 is the oldest line held.
+  bool view(uint8_t index, LogView &out) const {
+    if (index >= count_) return false;
+    const Slot &slot = at(index);
+    out = {slot.seq, slot.seconds, slot.repeats, slot.message};
+    return true;
+  }
 
   // Index 0 is the oldest line held: "[hh:mm:ss] message", plus " (xN)" for repeats.
   void render(uint8_t index, char *out, size_t len) const {
@@ -50,8 +85,7 @@ class LogRing {
       out[0] = '\0';
       return;
     }
-    const uint8_t oldest = static_cast<uint8_t>((head_ + Lines - count_) % Lines);
-    const Slot &slot = slots_[(oldest + index) % Lines];
+    const Slot &slot = at(index);
     const unsigned h = slot.seconds / 3600, m = (slot.seconds / 60) % 60, s = slot.seconds % 60;
     if (slot.repeats > 1) {
       snprintf(out, len, "[%02u:%02u:%02u] %s (x%u)", h, m, s, slot.message, slot.repeats);
@@ -64,12 +98,20 @@ class LogRing {
   struct Slot {
     char message[LOG_LINE_LEN];
     uint32_t seconds;
+    uint32_t seq;
     uint16_t repeats;
   };
+
+  const Slot &at(uint8_t index) const {
+    const uint8_t oldest = static_cast<uint8_t>((head_ + Lines - count_) % Lines);
+    return slots_[(oldest + index) % Lines];
+  }
 
   Slot slots_[Lines] = {};
   uint8_t head_ = 0;
   uint8_t count_ = 0;
+  uint32_t seq_ = 0;
+  uint32_t evicted_ = 0;
 };
 
 using LogBuffer = LogRing<LOG_LINES>;

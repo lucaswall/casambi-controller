@@ -21,6 +21,18 @@ bool begin() {
 
 bool present() { return g_mounted && LittleFS.exists(kPath); }
 
+Usage usage() {
+  Usage u{g_mounted, 0, 0, 0};
+  if (!g_mounted) return u;
+  u.total = LittleFS.totalBytes();
+  u.used = LittleFS.usedBytes();
+  if (LittleFS.exists(kPath)) {
+    File f = LittleFS.open(kPath, "r");
+    if (f) u.network_bytes = f.size();
+  }
+  return u;
+}
+
 bool load(JsonDocument &doc) {
   if (!present()) return false;
   File f = LittleFS.open(kPath, "r");

@@ -226,6 +226,45 @@ void test_what_is_tracked_and_how() {
   TEST_ASSERT_EQUAL(Track::Expect, track(echoed, t, kOn, false));
 }
 
+// What the agent API's command journal is told: a command whose units all reported, and one a
+// newer command took over.
+static std::vector<std::pair<Settled, uint32_t>> g_settled;
+static void note_settled(const Sent &, Settled how, uint32_t latency) { g_settled.push_back({how, latency}); }
+
+void test_the_observer_hears_a_confirmation_with_its_latency() {
+  g_settled.clear();
+  Confirmations c;
+  c.observe(note_settled);
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
+  report(c, 3, 1075, Expect::Kind::On);
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+  TEST_ASSERT_EQUAL(Settled::Confirmed, g_settled[0].first);
+  TEST_ASSERT_EQUAL_UINT32(75, g_settled[0].second);
+}
+
+void test_the_observer_hears_an_entry_a_newer_command_took_over() {
+  g_settled.clear();
+  Confirmations c;
+  c.observe(note_settled);
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
+  c.on_sent(bit(3), 0, 1100, kOff, light(4, false), none);
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+  TEST_ASSERT_EQUAL(Settled::Replaced, g_settled[0].first);
+  TEST_ASSERT_EQUAL_UINT8(1, c.count());
+}
+
+void test_a_partial_report_tells_the_observer_nothing() {
+  g_settled.clear();
+  Confirmations c;
+  c.observe(note_settled);
+  c.on_sent(bit(1) | bit(2), 0, 1000, kOn, group(1, 5), none);
+  report(c, 1, 1050, Expect::Kind::On);
+  TEST_ASSERT_EQUAL_UINT32(0, g_settled.size());
+  report(c, 2, 1090, Expect::Kind::On);
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+  TEST_ASSERT_EQUAL_UINT32(90, g_settled[0].second);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_a_matching_report_confirms_with_its_latency);
@@ -241,5 +280,8 @@ int main() {
   RUN_TEST(test_a_session_end_hands_over_every_entry);
   RUN_TEST(test_the_fallback_leaves_members_to_newer_commands_and_scenes);
   RUN_TEST(test_what_is_tracked_and_how);
+  RUN_TEST(test_the_observer_hears_a_confirmation_with_its_latency);
+  RUN_TEST(test_the_observer_hears_an_entry_a_newer_command_took_over);
+  RUN_TEST(test_a_partial_report_tells_the_observer_nothing);
   return UNITY_END();
 }

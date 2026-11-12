@@ -10,6 +10,7 @@
 
 #include "casambi_model.h"
 #include "casambi_protocol.h"
+#include "command_journal.h"
 #include "command_queue.h"
 #include "confirm.h"
 
@@ -102,7 +103,11 @@ constexpr uint8_t kMaxAdvertisers = 32;  // a house's worth of units and the net
 void begin(Network *network, const uint8_t address[6]);
 bool started();
 
-bool submit(const Command &c);  // from any task; held while the link is down. False: dropped
+// From any task; held while the link is down. False: dropped. Every command gets a ticket, the
+// journal's name for it (command(), commands()), refused ones included.
+bool submit(Command c, uint32_t *ticket = nullptr);
+bool command(uint32_t ticket, JournalEntry &out);
+uint8_t commands(JournalEntry *out, uint8_t cap);  // the newest cap, oldest first
 void reconnect();               // drop the session and start over
 void survey();                  // listen for every advertiser: in a session, or on the next attempt
 // The next attempt dials this unit's own address (-1: the network address), once. False when it
@@ -111,6 +116,15 @@ bool connect_via(int16_t unit);
 void pause();                   // stop using the radio for good: OTA is about to reboot
 // The stored key was refused twice in a row: the cloud may have new keys. Clears what it returns.
 bool take_refresh_request();
+
+// What this build asks of the link, for the API's debug document.
+struct Settings {
+  uint16_t interval_min_ms, interval_max_ms, supervision_ms, mtu;
+  int8_t tx_power_dbm;
+  uint32_t scan_ms, survey_ms, connect_timeout_ms, step_timeout_ms, backoff_max_ms, loop_stuck_ms;
+  uint32_t stack_bytes;
+};
+Settings settings();
 
 Stats stats();
 uint8_t advertisers(Advertiser *out, uint8_t cap);

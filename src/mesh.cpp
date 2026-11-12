@@ -14,10 +14,12 @@
 #include "advert_table.h"
 #include "casambi_crypto.h"
 #include "casambi_protocol.h"
+#include "command_journal.h"
 #include "connect_policy.h"
 #include "ecdh.h"
 #include "invocation.h"
 #include "log.h"
+#include "restart.h"
 #include "timing.h"
 
 namespace casambi::mesh {
@@ -151,6 +153,11 @@ bool g_logged_config = false;
 bool g_logged_client = false;
 bool g_logged_stream = false;
 Confirmations g_confirm;
+// What became of every command, for the agent API: written by the loop task (submit) and this
+// one. A leaf lock: nothing else is taken while it is held.
+std::mutex g_journal_lock;
+CommandJournal g_journal;
+std::atomic<uint32_t> g_tickets{0};
 // The seq of the last command taken that names each unit, alone or in a group, and of the last
 // scene: a group's fallback must override neither.
 uint32_t g_touch[kMaxUnits];
@@ -167,8 +174,7 @@ void beat() {
   // Not while paused: an OTA upload holds the loop as long as it takes, and ends in a reboot.
   if (!g_pause && static_cast<int32_t>(stuck) > static_cast<int32_t>(kLoopStuckMs)) {
     logerror("mesh", "the main loop has not run for %us; restarting", (unsigned)(stuck / 1000));
-    delay(500);
-    ESP.restart();
+    restart::now("the main loop stalled");
   }
 }
 
@@ -323,6 +329,38 @@ void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
   if (xQueueSend(g_rx, &rx, 0) != pdTRUE) g_rx_overflow++;
 }
 
+uint32_t next_ticket() {
+  uint32_t t = ++g_tickets;
+  if (!t) t = ++g_tickets;  // 0 means none
+  return t;
+}
+
+template <class Fn>
+void journal(Fn &&fn) {
+  std::lock_guard<std::mutex> hold(g_journal_lock);
+  fn(g_journal);
+}
+
+void journal_finish(uint32_t ticket, Outcome o) {
+  journal([&](CommandJournal &j) { j.finish(ticket, o, millis()); });
+}
+
+void on_pending_gone(const Command &c, Gone why) {
+  journal_finish(c.ticket, why == Gone::Superseded ? Outcome::Superseded
+                           : why == Gone::Expired  ? Outcome::Expired
+                                                   : Outcome::Overflow);
+}
+
+void on_settled(const Sent &s, Settled how, uint32_t latency) {
+  journal([&](CommandJournal &j) {
+    if (how == Settled::Confirmed) {
+      j.confirmed(s.cmd.ticket, millis(), latency);
+    } else {
+      j.finish(s.cmd.ticket, Outcome::Replaced, millis());
+    }
+  });
+}
+
 // Every command goes through g_pending: the latest per light replaces one still waiting (a
 // slider drag sends dozens), and the queue cannot fill during an outage.
 void take(const Command &c) {
@@ -348,17 +386,25 @@ void take(const Command &c) {
 
 // What Home Assistant would have sent units[index] for a group command: a command per channel of a
 // multi-channel unit, at the group command's arrival time.
-void take_for_unit(uint8_t index, const Command &group) {
+// Each gets its own ticket naming the group command's. Returns how many were taken.
+uint8_t take_for_unit(uint8_t index, const Command &group) {
   const FixtureType *t = g_net->type_of(g_net->units[index]);
-  if (!t) return;
+  if (!t) return 0;
   Command c = group;
   c.kind = Command::Kind::Light;
   c.id = g_net->units[index].device_id;
+  c.parent = group.ticket;
+  c.source = Command::Source::Fallback;
   const int channels = light_kind(*t) == LightKind::Channels ? count_controls(*t, ControlType::Dimmer) : 0;
+  uint8_t n = 0;
   for (int ch = channels ? 0 : -1; ch < channels; ch++) {
     c.channel = static_cast<int8_t>(ch);
+    c.ticket = next_ticket();
+    journal([&](CommandJournal &j) { j.received(c, c.at_ms); });
     take(c);
+    n++;
   }
+  return n;
 }
 
 void absorb_commands() {
@@ -806,13 +852,18 @@ void group_done(const Sent &s, bool ended) {
   mark_unconfirmed(s.expect);
   const uint64_t resend = fallback_members(s.expect, s.cmd.seq, g_touch, g_scene_seq);
   const uint64_t skipped = s.expect & ~resend;
+  uint8_t children = 0;
   for (uint8_t i = 0; i < g_net->nunits; i++) {
-    if (resend >> i & 1) take_for_unit(i, s.cmd);
+    if (resend >> i & 1) children += take_for_unit(i, s.cmd);
   }
   char target[32], state[16], head[96], sent[112] = "", left[112] = "", list[80];
   command_text(s.cmd, target, sizeof target, state, sizeof state);
   const unsigned reached = s.tracked - static_cast<unsigned>(__builtin_popcountll(s.expect));
   const uint32_t ms = millis() - s.sent_at;
+  journal([&](CommandJournal &j) {
+    j.group_done(s.cmd.ticket, millis(), static_cast<uint8_t>(reached), ended);
+    j.add_children(s.cmd.ticket, children);
+  });
   if (ended) {
     snprintf(head, sizeof head, "%s %s: %u of %u reached before the session ended", target, state, reached, s.tracked);
   } else {
@@ -834,8 +885,12 @@ void group_done(const Sent &s, bool ended) {
 // (ended). A unit entry's local echo would otherwise pass for a report, and a later group command
 // would skip that unit as a no-op.
 void entry_gone(const Sent &s, bool ended) {
-  if (is_group(s.cmd)) group_done(s, ended);
-  else mark_unconfirmed(s.expect);
+  if (is_group(s.cmd)) {
+    group_done(s, ended);
+    return;
+  }
+  mark_unconfirmed(s.expect);
+  journal_finish(s.cmd.ticket, ended ? Outcome::SessionEnded : Outcome::Overflow);
 }
 
 void pushed_out(const Sent &s) { entry_gone(s, false); }
@@ -847,6 +902,7 @@ bool execute_group(const Command &c) {
   const int group = all ? -1 : g_net->group_index(c.id);
   if (!all && group < 0) {
     logerror("mesh", "no group %u in this network", c.id);
+    journal_finish(c.ticket, Outcome::Invalid);
     return true;
   }
   const Action a = plan_group(all ? TargetKind::All : TargetKind::Group, c.id, c.light);
@@ -873,11 +929,17 @@ bool execute_group(const Command &c) {
   }
   const uint32_t sent_at = millis();
   if (!send(a)) return false;
+  journal([&](CommandJournal &j) {
+    j.sent(c.ticket, sent_at, static_cast<uint8_t>(__builtin_popcountll(expect | noop)),
+           static_cast<uint8_t>(__builtin_popcountll(expect)));
+  });
   g_confirm.on_sent(expect, noop, sent_at, what, c, pushed_out);
   const uint64_t own = fallback_members(onoff, c.seq, g_touch, g_scene_seq);
+  uint8_t children = 0;
   for (uint8_t i = 0; i < g_net->nunits; i++) {
-    if (own >> i & 1) take_for_unit(i, c);
+    if (own >> i & 1) children += take_for_unit(i, c);
   }
+  journal([&](CommandJournal &j) { j.add_children(c.ticket, children); });
   char target[32], state[16], list[80], own_text[128] = "";
   command_text(c, target, sizeof target, state, sizeof state);
   if (own) {
@@ -900,6 +962,7 @@ bool execute(const Command &c) {
     if (c.kind == Command::Kind::Scene) {
       if (g_net->scene_index(c.id) < 0) {
         logerror("mesh", "no scene %u in this network", c.id);
+        journal_finish(c.ticket, Outcome::Invalid);
         return true;
       }
       a = plan_scene(c.id);
@@ -909,6 +972,7 @@ bool execute(const Command &c) {
       if (t) a = plan_light(g_net->units[index], *t, c.channel, c.light);
       if (!a.valid) {
         logerror("mesh", "unit %u channel %d is not a light this network has", c.id, c.channel);
+        journal_finish(c.ticket, Outcome::Invalid);
         return true;
       }
       // Before the local echo below changes what the unit holds.
@@ -919,6 +983,9 @@ bool execute(const Command &c) {
   // Before the write, which waits for its response: the unit's report can arrive meanwhile.
   const uint32_t sent_at = millis();
   if (!send(a)) return false;
+  journal([&](CommandJournal &j) {
+    j.sent(c.ticket, sent_at, how == Track::None ? 0 : 1, how == Track::Expect ? 1 : 0);
+  });
   if (how != Track::None) {
     const uint64_t bit = uint64_t{1} << index;
     g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c, pushed_out);
@@ -951,6 +1018,7 @@ void expire_confirmations() {
       return;
     }
     mark_unconfirmed(s.expect);
+    if (s.expect) journal_finish(s.cmd.ticket, Outcome::Unconfirmed);
     if (!s.expect || cut) return;
     char unit[32], state[16];
     command_text(s.cmd, unit, sizeof unit, state, sizeof state);
@@ -1344,6 +1412,7 @@ End serve() {
     }
     Command c;
     if (!g_link_lost && g_pending.pop(millis(), g_back_at, c) && !execute(c)) {
+      journal([&](CommandJournal &j) { j.write_failed(c.ticket); });
       g_pending.requeue(c);
       return g_link_lost ? End::Dropped : End::WriteFailed;
     }
@@ -1443,8 +1512,8 @@ void task(void *) {
   for (;;) {
     beat();
     if (g_pause) {
-      set_phase(Phase::Paused);
       hang_up();
+      set_phase(Phase::Paused);  // after: paused means the radio is released
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
@@ -1520,6 +1589,8 @@ void begin(Network *network, const uint8_t address[6]) {
     g_nodes.set_lights(lights);
   }
   g_loop_beat = millis();  // called from the loop, possibly after a long cloud fetch
+  g_pending.observe(on_pending_gone);
+  g_confirm.observe(on_settled);
   g_rx = xQueueCreate(kRxDepth, sizeof(Rx));
   g_cmd = xQueueCreate(kCmdDepth, sizeof(Command));
   NimBLEDevice::init("casambi-controller");
@@ -1538,16 +1609,32 @@ void begin(Network *network, const uint8_t address[6]) {
 
 bool started() { return g_task != nullptr; }
 
-bool submit(const Command &c) {
-  if (!g_cmd) {
-    logerror("mesh", "no network loaded yet; command dropped");
-    return false;
-  }
-  if (xQueueSend(g_cmd, &c, 0) != pdTRUE) {
-    logerror("mesh", "command queue full; command dropped");
-    return false;
-  }
+bool submit(Command c, uint32_t *ticket) {
+  c.ticket = next_ticket();
+  if (ticket) *ticket = c.ticket;
+  journal([&](CommandJournal &j) { j.received(c, c.at_ms); });
+  const char *why = !g_cmd                              ? "no network loaded yet"
+                    : xQueueSend(g_cmd, &c, 0) != pdTRUE ? "command queue full"
+                                                         : nullptr;
+  if (!why) return true;
+  logerror("mesh", "%s; command dropped", why);
+  journal_finish(c.ticket, Outcome::Refused);
+  return false;
+}
+
+bool command(uint32_t ticket, JournalEntry &out) {
+  std::lock_guard<std::mutex> hold(g_journal_lock);
+  const JournalEntry *e = g_journal.find(ticket);
+  if (!e) return false;
+  out = *e;
   return true;
+}
+
+uint8_t commands(JournalEntry *out, uint8_t cap) {
+  std::lock_guard<std::mutex> hold(g_journal_lock);
+  const uint8_t n = g_journal.count() < cap ? g_journal.count() : cap;
+  for (uint8_t i = 0; i < n; i++) out[i] = g_journal.at(static_cast<uint8_t>(g_journal.count() - n + i));
+  return n;
 }
 
 void reconnect() { g_reconnect = true; }
@@ -1565,6 +1652,21 @@ bool connect_via(int16_t unit) {
 void pause() { g_pause = true; }
 
 bool take_refresh_request() { return g_refresh.exchange(false); }
+
+Settings settings() {
+  return {kIntervalMin * 5 / 4,
+          kIntervalMax * 5 / 4,
+          kSupervision * 10,
+          kMtu,
+          kTxPowerDbm,
+          kScanMs,
+          kSurveyMs,
+          kConnectTimeoutMs,
+          kStepTimeoutMs,
+          kBackoffMs[sizeof kBackoffMs / sizeof kBackoffMs[0] - 1],
+          kLoopStuckMs,
+          kStackBytes};
+}
 
 Stats stats() {
   Stats s;

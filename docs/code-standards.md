@@ -77,6 +77,22 @@ working. Treat its design with the same seriousness as the radio path.
 - **Escape everything that came from somewhere else.** Unit and scene names come from the Casambi
   app. The page uses `textContent`, never `innerHTML`; JSON is built with ArduinoJson.
 
+## The API is load-bearing too
+
+Agents test and run this board through `docs/api.md`, often with no one watching the page.
+
+- **Every route is declared once more.** A new endpoint goes in `include/api_routes.h` and in the
+  spec in `include/openapi.h`, and is registered with `route()`; `test/test_api` fails otherwise.
+  `docs/api.md` says what it is for.
+- **Anything new worth reading gets a field.** A counter, a decision or a state the log reports
+  goes in `/api/status` or the debug document as well, as a number or a name, not only as text in
+  a log line.
+- **An action's reply is a ticket, not a promise.** It says whether the command was taken; the
+  journal says whether the light changed. Never answer "done" for something the board has not
+  observed.
+- **Null, not zero, for what is not known yet.** An agent reads a 0 as a measurement.
+- **The keys never leave.** Nothing under `/api` serves the network document, its keys or its id.
+
 ## Testing
 
 Logic that does not touch hardware is tested on the desktop, where a failure costs a

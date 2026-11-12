@@ -14,6 +14,7 @@ constexpr const char PAGE_HTML[] = R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>casambi-controller</title>
+<link rel="service-desc" type="application/json" href="/openapi.json">
 <style>
 :root{--bg:#0e1116;--card:#171c24;--line:#262d38;--fg:#e6eaf0;--dim:#8b95a5;--ok:#3ddc84;--warn:#f0b429;--bad:#ff6b6b;--acc:#4f8cff}
 *{box-sizing:border-box}
@@ -70,7 +71,8 @@ const limit=()=>AbortSignal.timeout?AbortSignal.timeout(10000):undefined;
 const get=url=>fetch(url,{cache:"no-store",signal:limit()});
 async function post(url,done){
  const m=$("msg");
- try{const r=await fetch(url,{method:"POST",signal:limit()}),t=(await r.text()).trim(),sent=r.status===200&&done;
+ try{const r=await fetch(url,{method:"POST",signal:limit()}),raw=(await r.text()).trim();let t=raw;try{const j=JSON.parse(raw);t=j.message||j.error||raw}catch(e){}
+  const sent=r.status===200&&done;
   m.textContent=sent?done:t;m.className=sent||r.ok&&!done?"":r.ok?"warn":"bad"}
  catch(e){m.textContent="the controller did not answer";m.className="bad"}
 }

@@ -12,4 +12,11 @@ bool load(JsonDocument &doc);
 bool save(const JsonDocument &doc);
 bool present();
 
+struct Usage {
+  bool mounted;
+  size_t total, used;   // the filesystem's bytes
+  size_t network_bytes; // the stored document's, 0 when none
+};
+Usage usage();
+
 }  // namespace casambi::store

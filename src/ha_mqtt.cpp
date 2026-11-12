@@ -250,6 +250,7 @@ void on_message(char *topic, uint8_t *payload, unsigned int len) {
   }
   Command c{};
   c.at_ms = millis();
+  c.source = Command::Source::Mqtt;
   uint8_t id = 0;
   int channel = -1, group = 0;
   if (topics::parse_light_set(topic, id, channel)) {

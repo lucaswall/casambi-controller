@@ -7,6 +7,7 @@
 #include <ctime>
 
 #include "log.h"
+#include "restart.h"
 
 namespace casambi::net {
 namespace {
@@ -33,14 +34,16 @@ void arm_ota() {
     g_ota_started = true;
     if (g_on_ota_start) g_on_ota_start();
   });
-  ArduinoOTA.onEnd([] { logline("ota", "done, rebooting"); });
+  ArduinoOTA.onEnd([] {
+    logline("ota", "done, rebooting");
+    restart::note("an OTA update");  // ArduinoOTA restarts by itself
+  });
   // Once started, the mesh is paused for good, so a failed upload reboots (the new image is never
   // activated). Not before: a wrong password from any host on the LAN must not reboot the board.
   ArduinoOTA.onError([](ota_error_t e) {
     logerror("ota", "error %u%s", static_cast<unsigned>(e), g_ota_started ? ", rebooting" : "");
     if (!g_ota_started) return;
-    delay(200);
-    ESP.restart();
+    restart::now("an OTA upload failed");
   });
   ArduinoOTA.begin();  // also starts mDNS as <hostname>.local
   g_ota_ready = true;
