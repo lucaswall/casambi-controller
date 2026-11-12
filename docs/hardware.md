@@ -17,8 +17,13 @@ wire their LED to another pin show nothing; the page and the log are unaffected.
 
 **Among the lights, not where the network cable is.** The point of this board is a short radio
 path: Casambi units are low-power, and every wall between the controller and the unit it connects
-through costs link margin. The page's "Heard on the radio" lists every unit the board hears and
-how strongly; the gateway (the unit serving the session) should read better than -80 dBm.
+through costs link margin. The page's "Heard on the radio" lists every unit the board hears, how
+strongly, how long ago and whether it accepts connections; the gateway (the unit serving the
+session) should read better than -80 dBm. The first scan after boot listens for its full six
+seconds to fill the list. After that the board scans only to reconnect, so the list ages; press
+**Listen** to hear everything again. During a session that is a ten-second scan at a tenth of the
+radio's time beside the live link; the unit holding the session is not heard then, and its
+"link signal" is the number to read.
 
 The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signal where it sits
 matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh
@@ -29,10 +34,13 @@ session does not get. Keep both strong.
 | Setting | Value | Why |
 |---|---|---|
 | TX power | +9 dBm | the ESP32's maximum |
-| Connection interval | 30–50 ms | what the gateway prefers is 20–40 ms; a little longer leaves WiFi room |
+| Connection interval | 30–40 ms | inside the 20–40 ms the gateway prefers, so it has no reason to ask again |
 | Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
-| Gateway requests below 2 s | refused | the session keeps 4 s; the page counts refusals |
+| Gateway parameter requests | accepted, keeping 4 s | the gateway's interval and latency, our timeout; the page counts them and shows the last |
 | ATT MTU | 247 | whole unit-state packets in one notification |
+
+The interval and timeout on the page are read back from the link every 10 s, and the log notes
+each change.
 
 Every drop is logged with its Bluetooth disconnect reason and how long the session lasted; the
 page shows the last one, the longest session and how long the last reconnect took. The board also

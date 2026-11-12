@@ -47,8 +47,9 @@ and drives real networks every day. So:
   produced by running that library's own code on the same inputs. A test that disagrees with the
   library is wrong until a capture from a real network says otherwise.
 - **Where this firmware differs from the library, say so where it differs**, with the reason.
-  The one deliberate difference today: a unit state that runs past the packet end is refused
-  rather than truncated.
+  The deliberate differences today: a unit state that runs past the packet end is refused rather
+  than truncated; the first read's version byte is masked rather than matched; an authentication
+  answer of `06` fails the attempt; an incoming packet counter that does not rise is refused.
 - New behaviour (a packet type, a control type) starts as a test with bytes from the library or
   from a capture, never from a guess.
 

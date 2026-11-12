@@ -22,26 +22,35 @@ namespace {
 
 // The network advertises several times a second; six seconds finds it through interference.
 constexpr uint32_t kScanMs = 6000;
+constexpr uint16_t kScanIntervalMs = 100;
+constexpr uint16_t kScanWindowMs = 50;  // half the time: WiFi shares the radio
+// Asked for during a session: a tenth of the radio's time, so the live link keeps its packets.
+// Ten seconds of it is one second of listening.
+constexpr uint32_t kSurveyMs = 10000;
+constexpr uint16_t kSurveyIntervalMs = 300;
+constexpr uint16_t kSurveyWindowMs = 30;
 constexpr uint32_t kConnectTimeoutMs = 8000;
 // Each handshake step. casambi-bt allows 15 s; a healthy gateway answers in well under one.
 constexpr uint32_t kStepTimeoutMs = 10000;
 // What the controller asks for, in the units the controller speaks (1.25 ms, 1.25 ms, events,
-// 10 ms). The gateway's own preference is a 1 s supervision timeout, so one second of lost
-// packets ends the session; on a weak link in a busy 2.4 GHz band that is what made the lights
-// drop every few minutes. Four seconds rides out a burst of interference.
+// 10 ms). The interval sits inside the gateway's own 20-40 ms preference. Its 1 s supervision
+// timeout ends the session on one second of lost packets; on a weak link in a busy 2.4 GHz band
+// that is what made the lights drop every few minutes. Four seconds rides out a burst of
+// interference.
 constexpr uint16_t kIntervalMin = 24;   // 30 ms
-constexpr uint16_t kIntervalMax = 40;   // 50 ms
+constexpr uint16_t kIntervalMax = 32;   // 40 ms
 constexpr uint16_t kLatency = 0;
 constexpr uint16_t kSupervision = 400;  // 4 s
-// A gateway request for a shorter timeout than this is refused and the session keeps ours.
-constexpr uint16_t kMinSupervision = 200;  // 2 s
 constexpr int8_t kTxPowerDbm = 9;          // the ESP32's maximum
 constexpr uint16_t kMtu = 247;
 constexpr uint32_t kBackoffMs[] = {0, 500, 1000, 2000, 4000, 8000, 15000};
 constexpr uint8_t kRescanAfter = 3;  // consecutive failures before an attempt scans first
 constexpr uint32_t kRssiEveryMs = 10000;
-constexpr uint32_t kAdvertiserTtlMs = 300000;
-constexpr uint32_t kWriteRetryMs = 200;
+// casambi-bt's first read and its send(): three tries, 0.5 s apart. A unit can answer ATT 0x0E
+// right after connecting.
+constexpr uint8_t kTries = 3;
+constexpr uint32_t kRetryMs = 500;
+constexpr uint32_t kSwitchLogEveryMs = 1000;
 constexpr size_t kRxMax = 244;  // a notification's payload at an MTU of 247
 constexpr UBaseType_t kRxDepth = 24;
 constexpr UBaseType_t kCmdDepth = kPendingCommands;
@@ -68,6 +77,7 @@ struct AdvSlot {
   int8_t rssi;
   int16_t unit;
   bool network;
+  bool connectable;
   bool used;
   uint32_t seen;
 };
@@ -78,12 +88,11 @@ std::mutex g_model;
 std::atomic<uint64_t> g_changed{0};
 std::atomic<uint32_t> g_heartbeat{0};
 std::atomic<bool> g_reconnect{false};
+std::atomic<bool> g_survey{false};
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
 std::atomic<bool> g_target_seen{false};
 std::atomic<int> g_disconnect_reason{0};
-std::atomic<uint32_t> g_refused{0};
-std::atomic<uint32_t> g_refused_timeout{0};
 std::atomic<uint32_t> g_rx_overflow{0};
 std::atomic<bool> g_ready{false};
 QueueHandle_t g_rx = nullptr;
@@ -101,6 +110,8 @@ NimBLERemoteCharacteristic *g_chr = nullptr;
 DeviceInfo g_info{};
 uint8_t g_key[16];
 uint32_t g_out_counter = 0;
+uint32_t g_in_counter = 0;
+bool g_logged_replay = false;
 uint16_t g_origin = 1;
 PendingCommands g_pending;
 uint8_t g_failures_in_row = 0;
@@ -110,8 +121,12 @@ std::atomic<uint32_t> g_last_valid_rx{0};
 uint32_t g_dropped_at = 0;
 bool g_was_dropped = false;
 uint32_t g_last_rssi = 0;
-uint32_t g_logged_refusals = 0;
+uint32_t g_logged_requests = 0;
 uint32_t g_logged_overflow = 0;
+bool g_scanned = false;
+bool g_surveying = false;
+bool g_switch_logged = false;
+uint32_t g_switch_logged_at = 0;
 
 void beat() { g_heartbeat = millis(); }
 
@@ -120,69 +135,88 @@ void set_phase(Phase p) {
   g_stats.phase = p;
 }
 
-// NimBLE reports HCI disconnect reasons offset by 0x200.
-const char *reason_name(int reason) {
-  switch (reason >= 0x200 && reason < 0x300 ? reason - 0x200 : -1) {
-    case 0x08: return "supervision timeout: the radio lost the gateway";
-    case 0x13: return "the gateway closed the connection";
-    case 0x16: return "closed by this controller";
-    case 0x22: return "link-layer response timeout";
-    case 0x3b: return "connection parameters refused";
-    case 0x3d: return "message integrity failure";
-    case 0x3e: return "the connection was never established";
+// NimBLE's codes: HCI errors offset by 0x200, its own host errors below that.
+const char *error_name(int code) {
+  switch (code) {
+    case 0x208: return "supervision timeout: the radio lost the gateway";
+    case 0x213: return "the gateway closed the connection";
+    case 0x216: return "closed by this controller";
+    case 0x21f: return "unspecified error";
+    case 0x222: return "link-layer response timeout";
+    case 0x223: return "link-layer procedure collision";
+    case 0x228: return "instant passed: a parameter update failed on a weak link";
+    case 0x22a: return "different transaction collision";
+    case 0x23a: return "controller busy";
+    case 0x23b: return "connection parameters refused";
+    case 0x23d: return "message integrity failure";
+    case 0x23e: return "the connection was never established";
+    case BLE_HS_ENOTCONN: return "not connected";
+    case BLE_HS_ETIMEOUT: return "timed out";
+    case BLE_HS_EBUSY: return "busy";
+    case BLE_HS_EREJECT: return "the last connection had not closed yet";
     default: return "other";
   }
 }
 
-void note(char *field, const char *fmt, va_list ap) {
-  std::lock_guard<std::mutex> hold(g_stats_lock);
-  vsnprintf(field, sizeof g_stats.last_failure, fmt, ap);
-}
-
+// Logged outside g_stats_lock: the scan and connection callbacks on the NimBLE host task wait
+// for it, and a console line takes milliseconds.
 bool fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool fail(const char *fmt, ...) {
+  char text[sizeof g_stats.last_failure];
   va_list ap;
   va_start(ap, fmt);
-  note(g_stats.last_failure, fmt, ap);
+  vsnprintf(text, sizeof text, fmt, ap);
   va_end(ap);
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
+    memcpy(g_stats.last_failure, text, sizeof text);
     g_stats.failures++;
-    logerror("mesh", "attempt failed: %s", g_stats.last_failure);
   }
+  logerror("mesh", "attempt failed: %s", text);
   if (g_failures_in_row < 255) g_failures_in_row++;
   return false;
 }
 
+// Under g_stats_lock. A full table gives up its oldest unit; the network's own row stays.
+AdvSlot *slot_for(const char *text, uint32_t now) {
+  for (AdvSlot &s : g_adv) {
+    if (s.used && strcmp(s.text, text) == 0) return &s;
+  }
+  AdvSlot *oldest = nullptr;
+  for (AdvSlot &s : g_adv) {
+    if (!s.used) return &s;
+    if (!s.network && (!oldest || now - s.seen > now - oldest->seen)) oldest = &s;
+  }
+  return oldest;
+}
+
 class ScanCallbacks : public NimBLEScanCallbacks {
+  // Everything is read from d before the lock: release_scan() frees d once the scan stops.
   void onResult(const NimBLEAdvertisedDevice *d) override {
-    if (!d->haveManufacturerData()) return;
-    const std::string md = d->getManufacturerData();
-    Advert a{};
-    if (!parse_advert(reinterpret_cast<const uint8_t *>(md.data()), md.size(), g_address, a)) return;
-    const std::string text = d->getAddress().toString();
+    const NimBLEAddress address = d->getAddress();
+    const bool exact = is_network_address(address.getVal(), g_address);
+    const std::string md = d->haveManufacturerData() ? d->getManufacturerData() : std::string();
+    Advert a{false, -1};
+    const bool casambi = parse_advert(reinterpret_cast<const uint8_t *>(md.data()), md.size(), g_address, a);
+    if (!exact && !casambi) return;
+    const int8_t rssi = d->getRSSI();
+    const bool connectable = d->isConnectable();
+    const std::string text = address.toString();
+    const uint32_t now = millis();
     std::lock_guard<std::mutex> hold(g_stats_lock);
-    AdvSlot *slot = nullptr;
-    for (AdvSlot &s : g_adv) {
-      if (s.used && text == s.text) slot = &s;
-    }
-    if (!slot) {
-      for (AdvSlot &s : g_adv) {
-        if (!slot && (!s.used || elapsed(millis(), s.seen, kAdvertiserTtlMs))) slot = &s;
-      }
-    }
-    if (slot) {
+    if (AdvSlot *slot = slot_for(text.c_str(), now)) {
       snprintf(slot->text, sizeof slot->text, "%s", text.c_str());
-      slot->rssi = d->getRSSI();
+      slot->rssi = rssi;
       slot->unit = a.unit;
-      slot->network = a.network;
+      slot->network = exact;
+      slot->connectable = connectable;
       slot->used = true;
-      slot->seen = millis();
+      slot->seen = now;
     }
-    if (a.network) {
-      g_stats.gateway_rssi = d->getRSSI();
-      if (d->isConnectable()) {
-        g_target = d->getAddress();
+    if (exact) {  // the configured address, as casambi-bt connects: never a payload match (see Advert)
+      g_stats.gateway_rssi = rssi;
+      if (connectable) {
+        g_target = address;
         g_have_target = true;
         g_target_seen = true;
       }
@@ -197,11 +231,22 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     g_ready = false;
   }
 
-  bool onConnParamsUpdateRequest(NimBLEClient *, const ble_gap_upd_params *p) override {
-    if (p->supervision_timeout >= kMinSupervision) return true;
-    g_refused_timeout = p->supervision_timeout;
-    g_refused++;
-    return false;
+  // Accepted with the gateway's interval and latency but our timeout. A refusal (0x3B) has never
+  // met a Casambi unit, and nRF5's ble_conn_params ends a link whose requests keep failing. NimBLE
+  // answers a link-layer request with the client's parameters and applies an L2CAP one from *p,
+  // a writable local in ble_l2cap_sig_update_req_rx, so both are set.
+  bool onConnParamsUpdateRequest(NimBLEClient *client, const ble_gap_upd_params *p) override {
+    {
+      std::lock_guard<std::mutex> hold(g_stats_lock);
+      g_stats.param_requests++;
+      g_stats.last_request = {p->itvl_min, p->itvl_max, p->latency, p->supervision_timeout};
+    }
+    uint16_t timeout = p->supervision_timeout > kSupervision ? p->supervision_timeout : kSupervision;
+    // A timeout must exceed (1 + latency) x interval x 2; a request where ours would not keeps its own.
+    if (timeout * 4u <= (1u + p->latency) * p->itvl_max) timeout = p->supervision_timeout;
+    client->setConnectionParams(p->itvl_min, p->itvl_max, p->latency, timeout);
+    const_cast<ble_gap_upd_params *>(p)->supervision_timeout = timeout;
+    return true;
   }
 };
 
@@ -248,28 +293,72 @@ void hang_up() {
   g_chr = nullptr;
 }
 
-bool scan() {
+// stop() from this task can land while onResult runs on the host task, holding a device that
+// clearResults() deletes; the wait lets that callback finish.
+void release_scan() {
+  NimBLEScan *s = NimBLEDevice::getScan();
+  if (s->isScanning()) s->stop();
+  beat();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  s->clearResults();
+}
+
+// full: listen for the whole scan, so the page lists every advertiser, rather than stopping at
+// the network's address.
+bool scan(bool full) {
   set_phase(Phase::Scanning);
   g_target_seen = false;
   NimBLEScan *s = NimBLEDevice::getScan();
+  s->setInterval(kScanIntervalMs);
+  s->setWindow(kScanWindowMs);
   if (!s->start(kScanMs, false, true)) return fail("the scan would not start");
-  while (s->isScanning() && !g_target_seen && !g_pause) {
+  if (full) logline("mesh", "listening for every advertiser for %us", (unsigned)(kScanMs / 1000));
+  g_scanned = true;
+  while (s->isScanning() && (full || !g_target_seen) && !g_pause) {
     beat();
     absorb_commands();
     vTaskDelay(pdMS_TO_TICKS(50));
   }
-  if (s->isScanning()) s->stop();
-  s->clearResults();
+  release_scan();
   if (!g_target_seen) return fail("the network's address was not heard in a %us scan", (unsigned)(kScanMs / 1000));
   return true;
 }
 
+void set_surveying(bool on) {
+  g_surveying = on;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_stats.surveying = on;
+}
+
+void start_survey() {
+  NimBLEScan *s = NimBLEDevice::getScan();
+  s->setInterval(kSurveyIntervalMs);
+  s->setWindow(kSurveyWindowMs);
+  if (!s->start(kSurveyMs, false, true)) {
+    logerror("mesh", "the survey scan would not start");
+    return;
+  }
+  set_surveying(true);
+  logline("mesh", "listening for every advertiser for %us, beside the session", (unsigned)(kSurveyMs / 1000));
+}
+
+void end_survey() {
+  release_scan();
+  set_surveying(false);
+}
+
+// No absorb_commands() between tries: a newer command for the same light would be overtaken by
+// this one when the caller puts it back.
 bool write(const uint8_t *data, size_t len) {
   const bool response = g_chr->canWrite();
-  if (g_chr->writeValue(data, len, response)) return true;
-  if (g_link_lost) return false;
-  vTaskDelay(pdMS_TO_TICKS(kWriteRetryMs));
-  return !g_link_lost && g_chr->writeValue(data, len, response);
+  for (uint8_t i = 0; i < kTries && !g_link_lost; i++) {
+    if (i) {
+      beat();
+      vTaskDelay(pdMS_TO_TICKS(kRetryMs));
+    }
+    if (g_chr->writeValue(data, len, response)) return true;
+  }
+  return false;
 }
 
 bool wait_rx(Rx &out) {
@@ -283,6 +372,18 @@ bool wait_rx(Rx &out) {
   return false;
 }
 
+// The gateway can move the interval and timeout at any time. True when they changed.
+bool read_conn_info() {
+  const NimBLEConnInfo info = g_client->getConnInfo();
+  const uint32_t interval = info.getConnInterval() * 1250u, timeout = info.getConnTimeout() * 10u;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  const bool changed = interval != g_stats.interval_us || timeout != g_stats.supervision_ms;
+  g_stats.interval_us = interval;
+  g_stats.supervision_ms = timeout;
+  g_stats.mtu = info.getMTU();
+  return changed;
+}
+
 bool connect() {
   set_phase(Phase::Connecting);
   NimBLEAddress target;
@@ -294,9 +395,12 @@ bool connect() {
   g_link_lost = false;
   g_disconnect_reason = 0;
   xQueueReset(g_rx);
+  // The last session may have taken the gateway's interval.
+  g_client->setConnectionParams(kIntervalMin, kIntervalMax, kLatency, kSupervision);
   const uint32_t start = millis();
   if (!g_client->connect(target, true, false, true)) {
-    return fail("connect to %s: error %d after %ums", target.toString().c_str(), g_client->getLastError(),
+    const int err = g_client->getLastError();
+    return fail("connect to %s: %s (0x%x) after %ums", target.toString().c_str(), error_name(err), err,
                 (unsigned)(millis() - start));
   }
   NimBLERemoteService *svc = g_client->getService(NimBLEUUID(kServiceUuid));
@@ -306,20 +410,26 @@ bool connect() {
       if ((g_chr = s->getCharacteristic(NimBLEUUID(kAuthCharUuid))) != nullptr) break;
     }
   }
+  if (!g_chr && (g_link_lost || !g_client->isConnected())) {
+    const int reason = g_disconnect_reason;
+    return fail("the link dropped during service discovery: %s (0x%x)", error_name(reason), reason);
+  }
   if (!g_chr) return fail("connected, but the gateway has no Casambi characteristic");
-  const NimBLEConnInfo info = g_client->getConnInfo();
-  std::lock_guard<std::mutex> hold(g_stats_lock);
-  g_stats.interval_us = info.getConnInterval() * 1250u;
-  g_stats.supervision_ms = info.getConnTimeout() * 10u;
-  g_stats.mtu = info.getMTU();
+  read_conn_info();
   return true;
 }
 
 bool handshake() {
   set_phase(Phase::Handshake);
   const uint32_t start = millis();
-  NimBLEAttValue first = g_chr->readValue();
-  if (first.size() == 0) return fail("the first read of the gateway returned nothing");
+  NimBLEAttValue first;
+  uint8_t reads = 0;
+  while (first.size() == 0 && reads < kTries && !g_link_lost && !g_pause) {
+    if (reads++) idle(kRetryMs);
+    first = g_chr->readValue();
+  }
+  if (first.size() == 0) return fail("the first read of the gateway returned nothing (%u tries)", reads);
+  if (reads > 1) logline("mesh", "the first read answered on try %u", reads);
   if (!parse_first_response(first.data(), first.size(), g_net->protocol, g_info)) {
     return fail("unexpected first answer: %02x %02x, %u bytes (protocol %u expected)", first.data()[0],
                 first.size() > 1 ? first.data()[1] : 0, (unsigned)first.size(), g_net->protocol);
@@ -355,12 +465,20 @@ bool handshake() {
   if (!wait_rx(rx)) return fail("the gateway did not answer the authentication");
   uint8_t body[kRxMax];
   incoming_nonce(g_info.nonce, rx.data, nonce);
-  if (rx.len < kHeaderLen + kMacLen || decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body) < 0) {
-    return fail("authentication refused: is the stored network key current?");
+  const int n = rx.len < kHeaderLen + kMacLen ? -1 : decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body);
+  // The MAC is keyed on the session key alone, so it verifies whatever network key was sent.
+  // casambi-bt stops there. Other ports read the body: 05 accepted, 06 refused. Only the refusal
+  // is enforced until a capture of this network's answer confirms the rest.
+  if (n < 0) return fail("the authentication answer did not verify");
+  if (n >= 1 && body[0] == 0x06) {
+    return fail("the network refused key %u: the stored network may be out of date; fetch it again", g_net->key_id);
   }
   g_out_counter = 2;
   g_origin = 1;
-  logline("mesh", "handshake with unit %u in %ums", g_info.unit, (unsigned)(millis() - start));
+  g_in_counter = le32(rx.data);
+  g_logged_replay = false;
+  logline("mesh", "handshake with unit %u in %ums: version byte %02x, authentication answer %02x, %d bytes",
+          g_info.unit, (unsigned)(millis() - start), first.data()[1], n >= 1 ? body[0] : 0, n);
   return true;
 }
 
@@ -419,6 +537,21 @@ bool execute(const Command &c) {
   return true;
 }
 
+// Logged for a capture: the decoder casambi-bt has was confirmed on EnOcean switches, not on a
+// Casambi one. Unit ids and opcodes, no key material.
+void log_switch_packet(const uint8_t *body, int n) {
+  if (g_switch_logged && !elapsed(millis(), g_switch_logged_at, kSwitchLogEveryMs)) return;
+  g_switch_logged = true;
+  g_switch_logged_at = millis();
+  constexpr int kPerLine = 96;
+  char hex[2 * kPerLine + 1];
+  for (int at = 0; at < n; at += kPerLine) {
+    const int m = n - at < kPerLine ? n - at : kPerLine;
+    for (int i = 0; i < m; i++) snprintf(hex + 2 * i, 3, "%02x", body[at + i]);
+    logline("mesh", "switch packet, %d bytes, from %d: %s", n, at, hex);
+  }
+}
+
 void handle(const Rx &rx) {
   uint8_t nonce[16], body[kRxMax];
   int n = -1;
@@ -426,18 +559,35 @@ void handle(const Rx &rx) {
     incoming_nonce(g_info.nonce, rx.data, nonce);
     n = decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body);
   }
+  // Units count up from the authentication answer. casambi-bt does not check, so a packet
+  // replayed into the session would be taken again; refused here, the first one logged.
+  const uint32_t counter = n >= 1 ? le32(rx.data) : 0;
+  const bool replayed = n >= 1 && counter <= g_in_counter;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.packets_in++;
-    if (n < 1) g_stats.bad_packets++;
+    if (n < 1 || replayed) {
+      g_stats.bad_packets++;
+    } else if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) {
+      g_stats.switch_packets++;
+    }
   }
   if (n < 1) {
     if (g_bad_in_row < 255) g_bad_in_row++;
     return;
   }
+  if (replayed) {
+    if (!g_logged_replay) {
+      g_logged_replay = true;
+      logerror("mesh", "packet counter %u after %u: refused as a replay", (unsigned)counter, (unsigned)g_in_counter);
+    }
+    return;
+  }
+  g_in_counter = counter;
   g_bad_in_row = 0;
   g_last_valid_rx = millis();
-  if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;  // switch events, config echoes
+  if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) log_switch_packet(body, n);
+  if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;  // config echoes
   std::lock_guard<std::mutex> hold(g_model);
   const bool whole = parse_unit_states(body + 1, static_cast<size_t>(n - 1), [](const UnitReport &r) {
     const int i = g_net->unit_index(r.id);
@@ -456,13 +606,18 @@ void handle(const Rx &rx) {
 }
 
 void log_side_counters() {
-  const uint32_t refused = g_refused;
-  if (refused != g_logged_refusals) {
-    g_logged_refusals = refused;
-    logline("mesh", "refused the gateway's request for a %ums supervision timeout (%u so far)",
-            (unsigned)(g_refused_timeout * 10), (unsigned)refused);
+  uint32_t requests;
+  ParamRequest r;
+  {
     std::lock_guard<std::mutex> hold(g_stats_lock);
-    g_stats.refused_param_requests = refused;
+    requests = g_stats.param_requests;
+    r = g_stats.last_request;
+  }
+  if (requests != g_logged_requests) {
+    g_logged_requests = requests;
+    const unsigned lo = r.interval_min * 125u, hi = r.interval_max * 125u;  // hundredths of a ms
+    logline("mesh", "the gateway asked for a %u.%02u-%u.%02ums interval, latency %u, a %ums timeout (%u so far)",
+            lo / 100, lo % 100, hi / 100, hi % 100, r.latency, r.timeout * 10u, (unsigned)requests);
   }
   const uint32_t overflow = g_rx_overflow;
   if (overflow != g_logged_overflow) {
@@ -480,14 +635,16 @@ End serve() {
   g_last_valid_rx = g_ready_since.load();  // the authentication answer
   g_bad_in_row = 0;
   g_ready = true;
+  Stats s;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.sessions++;
     if (g_was_dropped) g_stats.last_reconnect_ms = millis() - g_dropped_at;
-    logline("mesh", "ready: interval %ums, timeout %ums, mtu %u%s", (unsigned)(g_stats.interval_us / 1000),
-            (unsigned)g_stats.supervision_ms, g_stats.mtu, g_was_dropped ? ", after a drop" : "");
-    if (g_was_dropped) logline("mesh", "back %ums after the drop", (unsigned)g_stats.last_reconnect_ms);
+    s = g_stats;
   }
+  logline("mesh", "ready: interval %ums, timeout %ums, mtu %u%s", (unsigned)(s.interval_us / 1000),
+          (unsigned)s.supervision_ms, s.mtu, g_was_dropped ? ", after a drop" : "");
+  if (g_was_dropped) logline("mesh", "back %ums after the drop", (unsigned)s.last_reconnect_ms);
   g_was_dropped = false;
   // A held channel command builds on its unit's state, so that report goes first.
   Rx rx;
@@ -505,6 +662,8 @@ End serve() {
     if (g_pause || g_reconnect) return End::Asked;
     if (g_bad_in_row >= kDesyncAfter) return End::Desynchronised;
     if (g_failures_in_row && elapsed(millis(), g_ready_since, kStableMs)) g_failures_in_row = 0;
+    if (g_survey.exchange(false) && !g_surveying) start_survey();
+    if (g_surveying && !NimBLEDevice::getScan()->isScanning()) end_survey();
     absorb_commands();
     // One command per pass, notifications drained between them: the gateway answers each with
     // unit states, and a burst written back to back would overflow g_rx.
@@ -520,8 +679,15 @@ End serve() {
     if (elapsed(millis(), g_last_rssi, kRssiEveryMs)) {
       g_last_rssi = millis();
       const int rssi = g_client->getRssi();
-      std::lock_guard<std::mutex> hold(g_stats_lock);
-      g_stats.link_rssi = rssi;
+      {
+        std::lock_guard<std::mutex> hold(g_stats_lock);
+        g_stats.link_rssi = rssi;
+      }
+      if (read_conn_info()) {
+        const Stats now = stats();
+        logline("mesh", "now interval %u.%02ums, timeout %ums", (unsigned)(now.interval_us / 1000),
+                (unsigned)(now.interval_us % 1000 / 10), (unsigned)now.supervision_ms);
+      }
     }
   }
 }
@@ -534,25 +700,28 @@ void ended(End end) {
     g_dropped_at = millis();
     g_was_dropped = true;
   }
-  std::lock_guard<std::mutex> hold(g_stats_lock);
-  g_stats.link_rssi = 0;
-  if (lasted > g_stats.longest_session_ms) g_stats.longest_session_ms = lasted;
-  char *text = g_stats.last_disconnect;
-  const size_t cap = sizeof g_stats.last_disconnect;
+  char text[sizeof g_stats.last_disconnect] = "";
   switch (end) {
     case End::Asked:
-      return;
+      break;
     case End::Dropped:
-      snprintf(text, cap, "%s (0x%x) after %us", reason_name(reason), reason, secs);
+      snprintf(text, sizeof text, "%s (0x%x) after %us", error_name(reason), reason, secs);
       break;
     case End::Desynchronised:
-      snprintf(text, cap, "session desynchronised: %u bad MACs in a row, after %us", (unsigned)kDesyncAfter, secs);
+      snprintf(text, sizeof text, "session desynchronised: %u bad MACs in a row, after %us", (unsigned)kDesyncAfter, secs);
       break;
     case End::WriteFailed:
-      snprintf(text, cap, "a write failed on a live link; hung up after %us", secs);
+      snprintf(text, sizeof text, "a write failed on a live link; hung up after %us", secs);
       break;
   }
-  if (end != End::WriteFailed) g_stats.drops++;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.link_rssi = 0;
+    if (lasted > g_stats.longest_session_ms) g_stats.longest_session_ms = lasted;
+    if (end == End::Asked) return;
+    memcpy(g_stats.last_disconnect, text, sizeof text);
+    if (end != End::WriteFailed) g_stats.drops++;
+  }
   logerror("mesh", "session ended: %s", text);
 }
 
@@ -571,10 +740,13 @@ void task(void *) {
       std::lock_guard<std::mutex> hold(g_stats_lock);
       have_target = g_have_target;
     }
-    const bool rescan = !have_target || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0);
+    // The first scan after boot runs in full, and so does one the page asks for.
+    const bool asked = g_survey.exchange(false);
+    const bool rescan = asked || !have_target || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0);
     bool backoff = true;
-    if ((!rescan || scan()) && connect() && handshake()) {
+    if ((!rescan || scan(asked || !g_scanned)) && connect() && handshake()) {
       const End end = serve();
+      if (g_surveying) end_survey();
       ended(end);
       backoff = end != End::Asked && !elapsed(millis(), g_ready_since, kStableMs);
       if (backoff && g_failures_in_row < 255) g_failures_in_row++;
@@ -614,11 +786,8 @@ void begin(Network *network, const uint8_t address[6]) {
   NimBLEScan *s = NimBLEDevice::getScan();
   s->setScanCallbacks(&g_scan_callbacks, true);  // every advertisement: the RSSI stays current
   s->setActiveScan(false);
-  s->setInterval(100);
-  s->setWindow(50);  // half the time: WiFi shares the radio
   g_client = NimBLEDevice::createClient();
   g_client->setClientCallbacks(&g_client_callbacks, false);
-  g_client->setConnectionParams(kIntervalMin, kIntervalMax, kLatency, kSupervision);
   g_client->setConnectTimeout(kConnectTimeoutMs);
   xTaskCreatePinnedToCore(task, "mesh", kStackBytes, nullptr, kPriority, &g_task, kCore);
   logline("mesh", "started: interval %u-%ums, supervision %ums asked, tx %d dBm", kIntervalMin * 5 / 4,
@@ -640,6 +809,8 @@ bool submit(const Command &c) {
 }
 
 void reconnect() { g_reconnect = true; }
+
+void survey() { g_survey = true; }
 
 void pause() { g_pause = true; }
 
@@ -664,13 +835,14 @@ uint8_t advertisers(Advertiser *out, uint8_t cap) {
   std::lock_guard<std::mutex> hold(g_stats_lock);
   const uint32_t now = millis();
   for (const AdvSlot &s : g_adv) {
-    if (!s.used || elapsed(now, s.seen, kAdvertiserTtlMs) || n == cap) continue;
+    if (!s.used || n == cap) continue;
     Advertiser &a = out[n++];
     memcpy(a.address, s.text, sizeof a.address);
     a.address[sizeof a.address - 1] = '\0';
     a.rssi = s.rssi;
     a.unit = s.unit;
     a.network = s.network;
+    a.connectable = s.connectable;
     a.age_ms = now - s.seen;
   }
   for (uint8_t i = 1; i < n; i++) {  // strongest first

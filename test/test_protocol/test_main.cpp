@@ -44,12 +44,17 @@ void test_first_response_fields() {
 }
 
 void test_first_response_version_rules() {
-  uint8_t r[23];
-  unhex("012b5d002a0003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", r);
+  uint8_t r[25];
+  unhex("012b5d002a0003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0001", r);
   DeviceInfo info{};
-  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));  // the 0x2B protocol 11 answers
-  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 10, info));
+  TEST_ASSERT_TRUE(parse_first_response(r, 23, 11, info));  // the 0x2B protocol 11 answers
+  TEST_ASSERT_TRUE(parse_first_response(r, 23, 10, info));
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));  // two trailing bytes
+  r[1] = 0x2c;  // flags 0x20 | protocol 12: a later Evolution firmware
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));
   r[1] = 0x0a;
+  TEST_ASSERT_TRUE(parse_first_response(r, sizeof r, 11, info));
+  r[1] = 0x09;  // Classic
   TEST_ASSERT_FALSE(parse_first_response(r, sizeof r, 11, info));
   r[1] = 0x0b;
   r[0] = 0x02;
@@ -121,6 +126,13 @@ void test_data_packet_framing() {
   const size_t n = data_packet(2, op, sizeof op, out, sizeof out);
   assert_hex("020000000728010100010c01000080", out, n);
   TEST_ASSERT_EQUAL_UINT(0, data_packet(2, op, sizeof op, out, 14));
+}
+
+void test_the_packet_counter_reads_back() {
+  uint8_t op[10], out[32];
+  unhex("28010100010c01000080", op);
+  data_packet(0x12345678, op, sizeof op, out, sizeof out);
+  TEST_ASSERT_EQUAL_HEX32(0x12345678, le32(out));
 }
 
 struct Seen {
@@ -202,6 +214,15 @@ void test_adverts_tell_the_network_from_its_units() {
   TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
 }
 
+void test_the_network_is_recognised_by_its_address() {
+  const uint8_t net[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x01};  // as written: first byte first
+  const uint8_t radio[6] = {0x01, 0x53, 0x00, 0x5E, 0x00, 0x00};  // as NimBLE holds it
+  const uint8_t other[6] = {0x02, 0x53, 0x00, 0x5E, 0x00, 0x00};
+  TEST_ASSERT_TRUE(is_network_address(radio, net));
+  TEST_ASSERT_FALSE(is_network_address(net, net));
+  TEST_ASSERT_FALSE(is_network_address(other, net));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_first_response_fields);
@@ -212,10 +233,12 @@ int main() {
   RUN_TEST(test_operations_match_the_library);
   RUN_TEST(test_set_state_opcode_and_limits);
   RUN_TEST(test_data_packet_framing);
+  RUN_TEST(test_the_packet_counter_reads_back);
   RUN_TEST(test_unit_states_match_the_library);
   RUN_TEST(test_a_state_running_past_the_end_is_refused);
   RUN_TEST(test_short_bodies_emit_nothing);
   RUN_TEST(test_addresses_parse_in_either_form);
   RUN_TEST(test_adverts_tell_the_network_from_its_units);
+  RUN_TEST(test_the_network_is_recognised_by_its_address);
   return UNITY_END();
 }

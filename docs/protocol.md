@@ -6,12 +6,16 @@ below is pinned by a test whose expected values came from running that library's
 
 ## The network
 
-A network is identified by a Bluetooth address. One unit at a time advertises it — service
-`0xFE4D`, manufacturer data (company 963) starting with that same address and the protocol
-version — and accepts the connection; which unit does so can change. Each unit also advertises
-under its own address, with the network address 12 bytes into its manufacturer data and its unit
-id right after (`parse_advert`, `test_adverts_tell_the_network_from_its_units`). The page lists
-both kinds under "Heard on the radio".
+A network is identified by a Bluetooth address. A unit advertises under it — service `0xFE4D`,
+manufacturer data (company 963) starting with that same address and the protocol version — and
+accepts the connection. Each unit also advertises under its own address, with the network
+address 12 bytes into its manufacturer data and its unit id right after (`parse_advert`,
+`test_adverts_tell_the_network_from_its_units`). The page lists both kinds under "Heard on the
+radio", with whether each accepts connections.
+
+The board connects to the configured address, as casambi-bt does, and never picks an advertiser
+by its payload: other devices can repeat the network's advertisement byte for byte (a TV did, in
+casambi-bt-hass#53). The page lists such a repeat as "network data from" its own address.
 
 Everything about a network — its units, their fixture types, scenes, and the keys — lives in the
 Casambi cloud. The board asks for it once and keeps it (see `include/network_doc.h`):
@@ -30,15 +34,22 @@ The session authenticates with the key of the highest role in the key store (the
 One GATT characteristic, `c9ffde48-ca5a-0001-ab83-8f519b482f77` in service `0xFE4D`, carries
 everything in both directions.
 
-1. **Read it.** `01 <protocol> <mtu> <unit:2 BE> <flags:2 BE> <nonce:16>`. Protocol 11 networks
-   answer `2B` in the version byte. `<unit>` is the unit serving this session.
+1. **Read it**, up to three times 0.5 s apart as casambi-bt does: a unit can answer ATT error
+   `0x0E` right after connecting. `01 <version> <mtu> <unit:2 BE> <flags:2 BE> <nonce:16>`, and
+   some units append two more bytes. `<unit>` is the unit serving this session. The version byte
+   reads as `flags:3 | protocol:5`: protocol 11 networks answer `2B`. casambi-bt requires the
+   exact value and broke when a firmware update changed it; this board accepts any protocol of
+   10 or more, since it cannot take a library update.
 2. **Subscribe** to its notifications. The device sends `02 <x:32 LE> <y:32 LE>`, its P-256 key.
 3. **ECDH.** Reverse the shared X coordinate to little-endian, SHA-256 it, fold the hash:
    `key[i] = h[i] ^ h[16+i]`. That 16-byte key is the session's AES key.
 4. **Write** `02 <our x:32 LE> <our y:32 LE> 01`. The device acknowledges with a lone `03`;
    anything longer of type 3 is a refusal.
 5. **Authenticate**: packet 1 is `01000000 04 <key id> SHA-256(network key ‖ nonce ‖ session key)`,
-   sealed as below. The device answers with one sealed packet; a MAC that verifies is success.
+   sealed as below. The device answers with one sealed packet. Its MAC is keyed on the session
+   key alone, so it verifies whatever network key was sent, and casambi-bt checks nothing more.
+   Other ports read the body as `05` accepted, `06` refused; this board fails the attempt on
+   `06` and logs the answer's first byte and length, so a capture can confirm the rest.
 
 ## Sealing
 
@@ -49,13 +60,17 @@ everything in both directions.
   Packet 1 is the authentication; operations count up from 2.
 - Incoming nonce: the packet's own 4 header bytes, then bytes 4–15 of the device nonce.
 
+Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
+
 ## Operations
 
 `<counter:4 LE> 07 <op>`, sealed, where `<op>` is
 
-`<flags:2 BE> <opcode> <origin:2 BE> <target:2 BE> 00 00 <payload>`
+`<flags:2 BE> <opcode> <origin:2 BE> <target:2 BE> <age:2 BE> <payload>`
 
-- flags: `lifetime << 11 | payload length`, lifetime 5
+- flags: `lifetime << 11 | payload length`, lifetime 5 as casambi-bt sends it (the Android app
+  reads it as seconds the mesh keeps re-flooding the op)
+- age: 10 ms ticks, 0 when sent
 - origin: a counter from 1, per session
 - target: `id << 8 | kind` — unit 1, group 2, scene 4; `0` is every unit
 
@@ -68,12 +83,18 @@ everything in both directions.
 
 ## Incoming packets
 
-After decryption the first byte is the type: 6 unit states, 7 switch events (not used here),
-9 the network's configuration (ignored).
+After decryption the first byte is the type: 6 unit states, 7 switch events, 9 the network's
+configuration (ignored). Switch events are not decoded yet: the page counts them and the log
+shows a body at most once a second, so a capture can show what a Casambi switch sends.
+
+Each packet's 4-byte counter must be greater than the last one's, counting from the
+authentication answer; an older one is dropped as a replay, counted as a bad packet, and the
+first per session is logged with both counters. casambi-bt does not check it.
 
 A unit-state body is a run of entries: `id`, `flags`, a byte whose high nibble is the state
-length minus one, up to three optional bytes (flags `04`, `08`, `10`), the state, and
-`(flags >> 6) & 3` padding bytes. Flag `01` is on, `02` online.
+length minus one, up to three optional bytes (flags `04`, `08`, `10`; casambi-bt guesses con
+and sid for the first two), the state, and `(flags >> 6) & 3` padding bytes. Flag `01` is on,
+`02` online.
 
 ## State bytes
 

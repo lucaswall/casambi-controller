@@ -93,7 +93,18 @@ void send_status() {
   link["packets_in"] = s.packets_in;
   link["packets_out"] = s.packets_out;
   link["bad_packets"] = s.bad_packets;
-  link["refused_param_requests"] = s.refused_param_requests;
+  link["switch_packets"] = s.switch_packets;
+  link["param_requests"] = s.param_requests;
+  if (s.param_requests) {
+    JsonObject r = link["param_request"].to<JsonObject>();
+    r["interval_min_ms"] = s.last_request.interval_min * 1.25;
+    r["interval_max_ms"] = s.last_request.interval_max * 1.25;
+    r["latency"] = s.last_request.latency;
+    r["timeout_ms"] = s.last_request.timeout * 10;
+  } else {
+    link["param_request"] = nullptr;
+  }
+  link["surveying"] = s.surveying;
   link["pending"] = s.pending;
   link["pending_dropped"] = s.pending_dropped;
 
@@ -105,6 +116,7 @@ void send_status() {
     a["address"] = adv[i].address;
     a["rssi"] = adv[i].rssi;
     a["network"] = adv[i].network;
+    a["connectable"] = adv[i].connectable;
     a["unit"] = adv[i].unit;
     a["name"] = unit_name(adv[i].unit);
     a["age_s"] = adv[i].age_ms / 1000;
@@ -265,6 +277,11 @@ void start() {
     logline("web", "reconnect asked for");
     mesh::reconnect();
     reply(202, "reconnecting\n");
+  });
+  server.on("/api/survey", HTTP_POST, [] {
+    if (!same_origin()) return;
+    mesh::survey();
+    reply(202, mesh::ready() ? "listening beside the session\n" : "listening on the next attempt\n");
   });
   server.on("/api/refresh", HTTP_POST, [] {
     if (!same_origin()) return;

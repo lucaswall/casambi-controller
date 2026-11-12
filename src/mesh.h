@@ -17,6 +17,12 @@ enum class Phase : uint8_t { Idle, Scanning, Connecting, Handshake, Ready, Backo
 
 const char *phase_name(Phase p);
 
+// The gateway's last connection parameter request, in the controller's units (1.25 ms, events,
+// 10 ms).
+struct ParamRequest {
+  uint16_t interval_min, interval_max, latency, timeout;
+};
+
 struct Stats {
   Phase phase;
   uint32_t attempts;        // connection attempts
@@ -34,7 +40,10 @@ struct Stats {
   uint32_t supervision_ms;
   uint16_t mtu;
   uint32_t packets_in, packets_out, bad_packets;
-  uint32_t refused_param_requests;
+  uint32_t switch_packets;     // type 7, not decoded yet: logged for a capture
+  uint32_t param_requests;
+  ParamRequest last_request;
+  bool surveying;              // a survey scan is running inside the session
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
   char last_failure[72];
@@ -44,12 +53,13 @@ struct Stats {
 struct Advertiser {
   char address[18];
   int8_t rssi;
-  int16_t unit;  // -1 for the network's own advertiser
-  bool network;
+  int16_t unit;  // -1: the network's payload, or no Casambi payload heard from the network's address
+  bool network;  // at the network's own address
+  bool connectable;
   uint32_t age_ms;
 };
 
-constexpr uint8_t kMaxAdvertisers = 12;
+constexpr uint8_t kMaxAdvertisers = 32;  // a house's worth of units and the network
 
 // address: the network's Bluetooth address. The network must be loaded and must outlive the task.
 void begin(Network *network, const uint8_t address[6]);
@@ -57,6 +67,7 @@ bool started();
 
 bool submit(const Command &c);  // from any task; held while the link is down. False: dropped
 void reconnect();               // drop the session and start over
+void survey();                  // listen for every advertiser: in a session, or on the next attempt
 void pause();                   // stop using the radio for good: OTA is about to reboot
 
 Stats stats();

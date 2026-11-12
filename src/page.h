@@ -41,7 +41,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospa
 <div class="card"><h2>Mesh link <button id="reconnect">Reconnect</button></h2><div class="grid" id="link"></div></div>
 <div class="card"><h2>Lights</h2><p id="msg"></p><div id="lights"></div></div>
 <div class="card"><h2>Scenes</h2><div class="scenes" id="scenes"></div></div>
-<div class="card"><h2>Heard on the radio</h2><div class="grid" id="heard"></div></div>
+<div class="card"><h2>Heard on the radio <button id="survey">Listen</button></h2><div class="grid" id="heard"></div></div>
 <div class="card"><h2>Network <button id="refresh">Fetch from cloud</button></h2><div class="grid" id="network"></div></div>
 <div class="card"><h2>Device</h2><div class="grid" id="device"></div></div>
 <div class="card"><h2>Errors</h2><pre id="errors"></pre></div>
@@ -94,6 +94,8 @@ function scenes(list){
 }
 $("reconnect").onclick=()=>post("/api/reconnect");
 $("refresh").onclick=()=>post("/api/refresh");
+$("survey").onclick=()=>post("/api/survey");
+const req=r=>r?" · last "+r.interval_min_ms+"-"+r.interval_max_ms+" ms, latency "+r.latency+", "+r.timeout_ms+" ms timeout":"";
 async function status(){
  try{
   const s=await (await fetch("/api/status",{cache:"no-store"})).json(),k=s.link;
@@ -102,10 +104,12 @@ async function status(){
    ["drops",k.drops,k.drops?"warn":""],["last reconnect",k.last_reconnect_ms?(k.last_reconnect_ms/1000).toFixed(1)+" s":"-"],
    ["last disconnect",k.last_disconnect||"-"],["attempts / sessions",k.attempts+" / "+k.sessions],["failed attempts",k.failures,k.failures?"warn":""],
    ["last failure",k.last_failure||"-"],["interval",k.interval_ms?k.interval_ms+" ms":"-"],["supervision timeout",k.supervision_ms?k.supervision_ms+" ms":"-"],
-   ["refused gateway requests",k.refused_param_requests],["mtu",k.mtu||"-"],["packets in / out",k.packets_in+" / "+k.packets_out],
-   ["bad packets",k.bad_packets,k.bad_packets?"warn":""],["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
+   ["gateway parameter requests",k.param_requests+req(k.param_request)],["mtu",k.mtu||"-"],["packets in / out",k.packets_in+" / "+k.packets_out],
+   ["bad packets",k.bad_packets,k.bad_packets?"warn":""],["switch packets",k.switch_packets],["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
   lights(s.lights);scenes(s.scenes);
-  rows($("heard"),s.heard.length?s.heard.map(a=>[a.network?"network "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")",dbm(a.rssi)+" · "+dur(a.age_s)+" ago",a.network?"ok":""]):[["nothing yet","-"]]);
+  $("survey").textContent=k.surveying?"Listening…":"Listen";
+  rows($("heard"),s.heard.length?s.heard.map(a=>[a.network?"network "+a.address:a.unit<0?"network data from "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")",
+   dbm(a.rssi)+" · "+dur(a.age_s)+" ago"+(a.connectable?" · connectable":""),a.network?"ok":""]):[["nothing yet","-"]]);
   const n=s.network;
   rows($("network"),[["name",n.name||"-"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
   const d=s.device;

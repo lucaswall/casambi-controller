@@ -10,7 +10,8 @@
 
 namespace casambi {
 
-constexpr const char *kServiceUuid = "0000fe4d-0000-1000-8000-00805f9b34fb";
+// Units declare the service in its 16-bit form; a 128-bit search costs a round trip first.
+constexpr uint16_t kServiceUuid = 0xFE4D;
 constexpr const char *kAuthCharUuid = "c9ffde48-ca5a-0001-ab83-8f519b482f77";
 constexpr uint16_t kManufacturerId = 963;
 
@@ -31,13 +32,20 @@ struct Target {
 
 inline uint16_t be16(const uint8_t *p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
 
+inline uint32_t le32(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
+         static_cast<uint32_t>(p[3]) << 24;
+}
+
 inline void reverse32(const uint8_t in[32], uint8_t out[32]) {
   for (int i = 0; i < 32; i++) out[i] = in[31 - i];
 }
 
 // The first read of the auth characteristic: type 1, the protocol version, then the device's
-// MTU, unit id and flags, and the 16-byte nonce the whole session is keyed on. Protocol 11
-// networks answer 0x2B in the version byte; casambi-bt accepts that without knowing why.
+// MTU, unit id and flags, and the 16-byte nonce the whole session is keyed on; some units append
+// two more bytes. The version byte reads as flags:3 | protocol:5 (0x2B = 0x20 | 11). casambi-bt
+// matches it exactly and broke when a firmware update changed it (lkempf/casambi-bt#28, #71);
+// this board cannot take a library update, so it accepts any Evolution value.
 struct DeviceInfo {
   uint8_t mtu;
   uint16_t unit;
@@ -47,7 +55,7 @@ struct DeviceInfo {
 
 inline bool parse_first_response(const uint8_t *data, size_t len, uint8_t protocol, DeviceInfo &out) {
   if (len < 23 || data[0] != 0x01) return false;
-  const bool version_ok = data[1] == protocol || (data[1] == 0x2B && (protocol == 10 || protocol == 11));
+  const bool version_ok = data[1] == protocol || (data[1] & 0x1F) >= kMinProtocol;
   if (!version_ok) return false;
   out.mtu = data[2];
   out.unit = be16(data + 3);
@@ -92,10 +100,11 @@ inline void auth_packet(uint8_t key_id, const uint8_t digest[32], uint8_t out[kA
 
 constexpr size_t kOpHeaderLen = 9;
 constexpr size_t kMaxPayload = 63;
-// casambi-bt and the official app both use 5; the field is how many mesh hops the op may take.
+// casambi-bt sends 5. The Android app reads the field as seconds the mesh keeps re-flooding the op.
 constexpr uint8_t kLifetime = 5;
 
-// flags (lifetime << 11 | payload length), op, origin, target, a zero word, payload; big-endian.
+// flags (lifetime << 11 | payload length), op, origin, target, age (10 ms ticks, 0 when sent),
+// payload; big-endian.
 inline size_t operation(uint16_t origin, OpCode op, Target target, const uint8_t *payload, size_t len,
                         uint8_t *out, size_t cap) {
   if (len > kMaxPayload || cap < kOpHeaderLen + len) return 0;
@@ -142,11 +151,22 @@ inline bool parse_address(const char *s, uint8_t out[6]) {
 // What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
 // radio delivers it). The network's own advertiser carries the network address straight after
 // the company id; each unit also advertises under its own address, with the network address
-// 12 bytes in and its unit id right after. Field meanings beyond those are unknown.
+// 12 bytes in and its unit id right after. Field meanings beyond those are unknown. Other devices
+// can repeat the network's payload (a TV did, casambi-bt-hass#53), so the board picks the network
+// by its address, as casambi-bt does, not by this.
 struct Advert {
-  bool network;  // the network's own address, the one to connect to
+  bool network;  // the payload is the network's own
   int16_t unit;  // the unit id a unit's advertisement names, -1 for the network's
 };
+
+// NimBLE holds an address least significant byte first; `network` is as written, first byte first.
+// Six bytes only: the address type does not matter.
+inline bool is_network_address(const uint8_t radio[6], const uint8_t network[6]) {
+  for (int i = 0; i < 6; i++) {
+    if (radio[i] != network[5 - i]) return false;
+  }
+  return true;
+}
 
 inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network[6], Advert &out) {
   if (len < 2 || md[0] != (kManufacturerId & 0xFF) || md[1] != (kManufacturerId >> 8)) return false;
