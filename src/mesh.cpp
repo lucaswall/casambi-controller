@@ -153,7 +153,7 @@ uint32_t g_logged_overflow = 0;
 uint32_t g_logged_dropped = 0;
 bool g_scanned = false;
 bool g_surveying = false;
-bool g_survey_asks = false;  // the survey running sends scan requests
+std::atomic<bool> g_survey_asks{false};  // the survey running sends scan requests; read on the host task
 uint32_t g_valid_at = 0;  // the last packet that passed its MAC, as received
 // Once per session each.
 bool g_logged_mac = false;
@@ -337,16 +337,76 @@ ClientCallbacks g_client_callbacks;
 // report after its callback, so the advertiser's slot is already filled in.
 ble_gap_event_listener g_gap_listener;
 
+struct AnswerSlot {
+  bool used;
+  uint8_t addr[6];
+  uint8_t type;
+  int8_t rssi;
+  uint16_t answers;
+  int32_t company;
+  char name[24];
+};
+AnswerSlot g_answerers[kMaxAnswerers];  // under g_stats_lock; cleared when an active survey starts
+
+// The local name and company id in an advertisement or scan response, where it carries them.
+void read_fields(const uint8_t *d, uint8_t len, AnswerSlot &a) {
+  for (uint8_t i = 0; i + 1 < len;) {
+    const uint8_t n = d[i];
+    if (n == 0 || i + 1 + n > len) break;
+    const uint8_t type = d[i + 1];
+    const uint8_t *v = d + i + 2;
+    const uint8_t vlen = n - 1;
+    if ((type == 0x09 || (type == 0x08 && !a.name[0])) && vlen) {
+      const uint8_t k = vlen < sizeof a.name - 1 ? vlen : sizeof a.name - 1;
+      for (uint8_t j = 0; j < k; j++) a.name[j] = v[j] >= 0x20 && v[j] < 0x7F ? static_cast<char>(v[j]) : '?';
+      a.name[k] = '\0';
+    } else if (type == 0xFF && vlen >= 2 && a.company < 0) {
+      a.company = v[0] | (v[1] << 8);
+    }
+    i += 1 + n;
+  }
+}
+
+void note_answerer(const ble_gap_disc_desc &d, bool answer) {
+  // A free slot, else the weakest held: a full table keeps the strongest answerers.
+  AnswerSlot *slot = nullptr, *spare = nullptr;
+  for (AnswerSlot &a : g_answerers) {
+    if (a.used && a.type == d.addr.type && memcmp(a.addr, d.addr.val, 6) == 0) {
+      slot = &a;
+      break;
+    }
+    if (!a.used) {
+      if (!spare || spare->used) spare = &a;
+    } else if (!spare || (spare->used && a.rssi < spare->rssi)) {
+      spare = &a;
+    }
+  }
+  if (!slot) {
+    if (!answer || !spare || (spare->used && spare->rssi >= d.rssi)) return;
+    slot = spare;
+    *slot = AnswerSlot{};
+    slot->used = true;
+    memcpy(slot->addr, d.addr.val, 6);
+    slot->type = d.addr.type;
+    slot->company = -1;
+  }
+  slot->rssi = d.rssi;
+  if (answer && slot->answers < 0xFFFF) slot->answers++;
+  read_fields(d.data, d.length_data, *slot);
+}
+
 int on_gap(ble_gap_event *event, void *) {
-  if (event->type != BLE_GAP_EVENT_DISC || event->disc.event_type != BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) return 0;
+  if (event->type != BLE_GAP_EVENT_DISC || !g_survey_asks) return 0;
+  const bool answer = event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP;
   std::lock_guard<std::mutex> hold(g_stats_lock);
   for (AdvSlot &a : g_adv) {
     if (!a.used || memcmp(a.addr, event->disc.addr.val, 6) != 0) continue;
-    if (a.scan_responses < 0xFFFF) a.scan_responses++;
-    g_stats.scan_responses_units++;
+    if (answer && a.scan_responses < 0xFFFF) a.scan_responses++;
+    if (answer) g_stats.scan_responses_units++;
     return 0;
   }
-  g_stats.scan_responses_other++;
+  if (answer) g_stats.scan_responses_other++;
+  note_answerer(event->disc, answer);
   return 0;
 }
 
@@ -518,6 +578,7 @@ void ask_for_answers(NimBLEScan *s, bool active) {
   g_stats.scan_responses_units = 0;
   g_stats.scan_responses_other = 0;
   for (AdvSlot &a : g_adv) a.scan_responses = 0;
+  for (AnswerSlot &a : g_answerers) a = AnswerSlot{};
 }
 
 // Only a connectable advertisement must answer a scan request; the rest are counted apart.
@@ -1846,6 +1907,31 @@ Probe probe_defaults() {
   p.retries = 0;
   p.hold_ms = 3000;
   return p;
+}
+
+uint8_t answerers(Answerer *out, uint8_t cap) {
+  uint8_t n = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    for (const AnswerSlot &a : g_answerers) {
+      if (!a.used || n == cap) continue;
+      Answerer &o = out[n++];
+      format_address(a.addr, o.address);
+      o.type = a.type;
+      o.rssi = a.rssi;
+      o.answers = a.answers;
+      o.company = a.company;
+      memcpy(o.name, a.name, sizeof o.name);
+    }
+  }
+  for (uint8_t i = 1; i < n; i++) {  // strongest first
+    for (uint8_t j = i; j > 0 && out[j].rssi > out[j - 1].rssi; j--) {
+      const Answerer t = out[j];
+      out[j] = out[j - 1];
+      out[j - 1] = t;
+    }
+  }
+  return n;
 }
 
 bool advert_address(int16_t unit, uint8_t addr[6], uint8_t &type) {

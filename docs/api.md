@@ -36,7 +36,7 @@ them and `src/web.cpp` to the same list of routes.
 
 | Endpoint | What it gives |
 |----------|---------------|
-| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` |
+| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority, battery, overheat, report age |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
 | `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
@@ -134,7 +134,8 @@ the log sums it up. A connectable advertisement must be answered, so a unit that
 it hears the board. Units heard loudly that never answer, while other devices do, are not hearing
 it, and a connection request then fails the same way (`0x23e`, "the connection was never
 established"). All of them are `null` until an active survey
-has run, and again after a passive one.
+has run, and again after a passive one. `answerers[]` lists up to 12 devices outside the network
+that answered (address, type, RSSI, count, company id, name), strongest first: a control to probe.
 
 ### Does a link form?
 

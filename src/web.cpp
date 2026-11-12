@@ -407,6 +407,20 @@ __attribute__((noinline)) void build_status(JsonDocument &doc) {
     number_or_null(a["scan_responses"], s.active_survey, adv[i].scan_responses);
   }
 
+  static mesh::Answerer ans[mesh::kMaxAnswerers];
+  const uint8_t nans = mesh::answerers(ans, mesh::kMaxAnswerers);
+  JsonArray answered = doc["answerers"].to<JsonArray>();
+  for (uint8_t i = 0; i < nans; i++) {
+    JsonObject a = answered.add<JsonObject>();
+    a["address"] = ans[i].address;
+    a["type"] = ans[i].type ? "random" : "public";
+    a["rssi"] = ans[i].rssi;
+    a["answers"] = ans[i].answers;
+    number_or_null(a["company"], ans[i].company >= 0, ans[i].company);
+    if (ans[i].name[0]) a["name"] = ans[i].name;
+    else a["name"] = nullptr;
+  }
+
   JsonObject net = doc["network"].to<JsonObject>();
   net["id_is_address"] = s.id_is_address;
   net["name"] = g_network->name;

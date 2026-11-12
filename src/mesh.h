@@ -130,6 +130,19 @@ struct ProbeResult {
   uint16_t interval, latency, timeout;  // what the link settled on, in Bluetooth units
 };
 
+// A device outside the network that answered a scan request in the last active survey: something
+// to probe that is not a Casambi unit.
+struct Answerer {
+  char address[18];
+  uint8_t type;      // 0 public, 1 random
+  int8_t rssi;
+  uint16_t answers;
+  int32_t company;   // its manufacturer data's company id, -1 none
+  char name[24];     // its advertised local name, empty none
+};
+constexpr uint8_t kMaxAnswerers = 12;
+uint8_t answerers(Answerer *out, uint8_t cap);  // strongest first
+
 // The address and type a unit (-1: the network) was last heard advertising from. False: not heard.
 bool advert_address(int16_t unit, uint8_t addr[6], uint8_t &type);
 // Taken between attempts, or at once while idle or backing off: a session in progress runs to its
