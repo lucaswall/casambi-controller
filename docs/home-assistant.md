@@ -18,7 +18,8 @@ several dimmers gets one light per channel. Units without a light control (a bat
 sensor) get no entity. No light offers flash or transition: a Casambi unit can be told neither.
 
 Last boot and link up since are times, unknown until NTP has answered; link up since is also
-unknown while the link is down. The Casambi Bridge device's "Visit" link opens the board's page at
+unknown while the link is down. Gateway signal is the live link's, unknown while it is down; the
+page keeps the last advertisement heard from the network, with its age. The Casambi Bridge device's "Visit" link opens the board's page at
 `http://<hostname>.local/`.
 
 ## Topics

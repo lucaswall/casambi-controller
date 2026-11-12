@@ -39,7 +39,7 @@ a radio TX power option, its highest setting is the one for a marginal link.
 | TX power | +9 dBm | the ESP32's maximum |
 | Connection interval | 30–40 ms | inside the 20–40 ms the gateway prefers, so it has no reason to ask again |
 | Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
-| Gateway parameter requests | accepted, keeping 4 s | the gateway's interval and latency, our timeout; the page counts them and shows the last |
+| Gateway parameter requests | accepted, keeping 4 s at least | the gateway's interval and latency, and the longer timeout of the two; the page counts them and shows the last |
 | ATT MTU | 247 | whole unit-state packets in one notification |
 
 The interval and timeout on the page are read back from the link every 10 s, and the log notes

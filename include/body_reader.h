@@ -10,7 +10,8 @@
 namespace casambi {
 
 // Client: int read(uint8_t *, size_t), negative or 0 for nothing yet, and connected().
-// wait: one pause of about 1 ms, so patience is the read timeout in milliseconds.
+// wait: one pause of about 1 ms, so patience is the read timeout in milliseconds; false ends the
+// body there (the caller's own deadline).
 template <typename Client, typename Wait>
 class BodyReader {
  public:
@@ -30,8 +31,7 @@ class BodyReader {
         len_ = static_cast<size_t>(r);
         return true;
       }
-      if (!client_.connected() || waited == patience_) return false;
-      wait_();
+      if (!client_.connected() || waited == patience_ || !wait_()) return false;
     }
   }
 

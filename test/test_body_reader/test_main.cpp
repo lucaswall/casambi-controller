@@ -45,7 +45,7 @@ static std::string numbers(int n) {
 void test_gaps_between_records_are_waited_out() {
   Socket sock{{"{\"units\":[", "", "", numbers(300), "", "]", "", "", "", ",\"name\":\"x\"}"}};
   int waits = 0;
-  BodyReader body(sock, [&] { waits++; }, 15000);
+  BodyReader body(sock, [&] { waits++; return true; }, 15000);
   JsonDocument doc;
   TEST_ASSERT_EQUAL(DeserializationError::Ok, deserializeJson(doc, body).code());
   TEST_ASSERT_EQUAL(300, doc["units"].size());
@@ -57,7 +57,7 @@ void test_gaps_between_records_are_waited_out() {
 void test_a_gap_longer_than_the_patience_ends_the_body() {
   Socket sock{{"{\"a\":", "", "", "", "", "", "1}"}};
   int waits = 0;
-  BodyReader body(sock, [&] { waits++; }, 3);
+  BodyReader body(sock, [&] { waits++; return true; }, 3);
   JsonDocument doc;
   TEST_ASSERT_EQUAL(DeserializationError::IncompleteInput, deserializeJson(doc, body).code());
   TEST_ASSERT_EQUAL(3, waits);
@@ -66,10 +66,20 @@ void test_a_gap_longer_than_the_patience_ends_the_body() {
 void test_a_closed_connection_ends_the_body_at_once() {
   Socket sock{{"{\"a\":"}};
   int waits = 0;
-  BodyReader body(sock, [&] { waits++; }, 15000);
+  BodyReader body(sock, [&] { waits++; return true; }, 15000);
   JsonDocument doc;
   TEST_ASSERT_EQUAL(DeserializationError::IncompleteInput, deserializeJson(doc, body).code());
   TEST_ASSERT_EQUAL(0, waits);
+}
+
+// The caller's deadline: a body still arriving when it passes ends there.
+void test_a_wait_that_gives_up_ends_the_body() {
+  Socket sock{{"{\"a\":", "", "", "", "1}"}};
+  int waits = 0;
+  BodyReader body(sock, [&] { return ++waits < 2; }, 15000);
+  JsonDocument doc;
+  TEST_ASSERT_EQUAL(DeserializationError::IncompleteInput, deserializeJson(doc, body).code());
+  TEST_ASSERT_EQUAL(2, waits);
 }
 
 int main() {
@@ -77,5 +87,6 @@ int main() {
   RUN_TEST(test_gaps_between_records_are_waited_out);
   RUN_TEST(test_a_gap_longer_than_the_patience_ends_the_body);
   RUN_TEST(test_a_closed_connection_ends_the_body_at_once);
+  RUN_TEST(test_a_wait_that_gives_up_ends_the_body);
   return UNITY_END();
 }

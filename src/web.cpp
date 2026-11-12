@@ -297,11 +297,9 @@ void queued(bool taken) {
 }
 
 // Checked here so the reply can say so: the mesh would discard it after the page had said sent.
-bool is_light(uint8_t id, int channel) {
+bool takes_light(uint8_t id, int channel) {
   mesh::ModelLock hold;
-  const int i = g_network->unit_index(id);
-  const FixtureType *t = i >= 0 ? g_network->type_of(g_network->units[i]) : nullptr;
-  return t && light_kind(*t) != LightKind::None && channel < count_controls(*t, ControlType::Dimmer);
+  return is_light(*g_network, id, channel);
 }
 
 bool is_scene(uint8_t id) {
@@ -322,7 +320,7 @@ void light() {
     reply(400, "state must be on or off\n");
     return;
   }
-  if (!is_light(static_cast<uint8_t>(id), static_cast<int>(ch))) {
+  if (!takes_light(static_cast<uint8_t>(id), static_cast<int>(ch))) {
     reply(404, "that unit is not a light\n");
     return;
   }

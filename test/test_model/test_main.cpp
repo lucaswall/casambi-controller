@@ -219,6 +219,38 @@ void test_a_unit_with_nothing_to_light_gets_no_command() {
   TEST_ASSERT_FALSE(plan_light(u, battery_switch(), -1, {false, -1}).valid);
 }
 
+// Checked before the page says sent: exactly what plan_light will make a command of.
+void test_is_light_names_what_a_command_can_reach() {
+  static Network n{};
+  n.types[0] = ted();
+  n.types[1] = two_channel();
+  n.types[2] = relay();
+  n.types[3] = battery_switch();
+  n.ntypes = 4;
+  for (uint8_t i = 0; i < 5; i++) {
+    n.units[i] = unit(static_cast<uint8_t>(i + 1), {});
+    n.units[i].type = static_cast<int8_t>(i < 4 ? i : -1);  // unit 5: a type the cloud did not have
+  }
+  n.nunits = 5;
+  TEST_ASSERT_FALSE(is_light(n, 9, -1));
+  TEST_ASSERT_FALSE(is_light(n, 5, -1));
+  TEST_ASSERT_FALSE(is_light(n, 4, -1));
+  TEST_ASSERT_TRUE(is_light(n, 1, -1));
+  TEST_ASSERT_TRUE(is_light(n, 1, 0));
+  TEST_ASSERT_FALSE(is_light(n, 1, 1));
+  TEST_ASSERT_TRUE(is_light(n, 2, -1));
+  TEST_ASSERT_TRUE(is_light(n, 2, 1));
+  TEST_ASSERT_FALSE(is_light(n, 2, 2));
+  TEST_ASSERT_TRUE(is_light(n, 3, -1));
+  TEST_ASSERT_FALSE(is_light(n, 3, 0));
+  for (uint8_t i = 0; i < 4; i++) {
+    for (int ch = -1; ch < 3; ch++) {
+      const Unit &u = n.units[i];
+      TEST_ASSERT_EQUAL(plan_light(u, *n.type_of(u), ch, {true, -1}).valid, is_light(n, u.device_id, ch));
+    }
+  }
+}
+
 void test_scene_recall() {
   const Action a = plan_scene(11);
   TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
@@ -245,6 +277,7 @@ int main() {
   RUN_TEST(test_consecutive_channel_commands_build_on_each_other);
   RUN_TEST(test_level_commands_leave_the_local_state_alone);
   RUN_TEST(test_a_unit_with_nothing_to_light_gets_no_command);
+  RUN_TEST(test_is_light_names_what_a_command_can_reach);
   RUN_TEST(test_scene_recall);
   return UNITY_END();
 }

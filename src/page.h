@@ -3,7 +3,8 @@
 // the lights, and a CDN round trip is the one thing that would make it hang. Everything shown
 // arrives through textContent, never innerHTML: unit and scene names come from the Casambi app.
 // A slider is held by pointer events, not focus: Safari never focuses a range input, so a poll
-// would move it under the finger, and Chrome keeps it focused long after release.
+// would move it under the finger, and Chrome keeps it focused long after release. The errors are
+// fetched when their count changes, and after a reboot, which restarts the count at zero.
 
 namespace casambi::web {
 
@@ -132,19 +133,23 @@ async function status(){
    ["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
    ["mqtt",d.mqtt+" · last publish "+ago(d.mqtt_publish_age_s)+" · "+d.mqtt_reconnects+" reconnects",d.mqtt==="connected"?"ok":"warn"],["errors logged",d.errors,d.errors?"warn":""]]);
   $("stale").textContent="updated "+new Date().toLocaleTimeString();$("stale").className="";
-  return d.errors;
+  return d;
  }catch(e){$("stale").textContent=why;$("stale").className="warn"}
 }
 async function text(url,id){
  try{const r=await get(url);if(!r.ok)return false;const t=await r.text(),p=$(id),end=p.scrollTop+p.clientHeight>=p.scrollHeight-4;p.textContent=t||"(none)";if(end)p.scrollTop=p.scrollHeight;return true}
  catch(e){return false}
 }
-let ticks=0,errorsShown=-1;
+let ticks=0,errorsShown=-1,uptime=0;
 async function tick(){
  try{
   if(document.hidden)return;
-  const errors=await status();
-  if(errors!==undefined&&errors!==errorsShown&&await text("/errors","errors"))errorsShown=errors;
+  const d=await status();
+  if(d){
+   if(d.uptime_s<uptime)errorsShown=-1;
+   uptime=d.uptime_s;
+   if(d.errors!==errorsShown&&await text("/errors","errors"))errorsShown=d.errors;
+  }
   if(ticks++%2===0)await text("/log","log");
  }finally{setTimeout(tick,3000)}
 }

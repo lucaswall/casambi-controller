@@ -46,8 +46,8 @@ struct Stats {
   bool surveying;              // a survey scan is running inside the session
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
-  char last_failure[72];
-  char last_disconnect[72];
+  char last_failure[112];  // the longest, a drop during discovery with its reason, is 107
+  char last_disconnect[112];
 };
 
 struct Advertiser {

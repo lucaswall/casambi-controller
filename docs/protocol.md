@@ -30,6 +30,8 @@ Casambi cloud. The board asks for it once and keeps it (see `include/network_doc
 The board asks once WiFi is up (a minute after boot when it already holds a network, see
 `docs/hardware.md`) and then daily. A failed check is retried after a minute, the wait doubling
 up to 6 hours (10 minutes while no network is stored); "Fetch from cloud" on the page asks at once.
+A fetch gets 90 s in all, and one still running then fails like any other: the main loop waits
+for it, and a loop held for three minutes restarts the board.
 A full answer at the revision already held counts as up to date, where casambi-bt goes by the
 `UPTODATE` status alone: loading it means a reboot, and the same answer after it would be a loop.
 A fixture type the cloud answers 404 for, or one beyond what the model holds, leaves its units

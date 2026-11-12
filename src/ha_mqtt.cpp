@@ -49,6 +49,7 @@ bool g_announce = false;  // Home Assistant restarted: everything again
 int8_t g_link = -1;       // what kLink last said: -1 nothing yet
 int8_t g_mesh = -1;       // and kMesh
 ha::MeshHold g_hold;
+bool g_held = false;  // what g_hold last said
 ha::LinkSince g_link_since;
 uint32_t g_last_bridge = 0;
 uint32_t g_last_drops = 0;
@@ -93,8 +94,10 @@ void publish_unit(uint8_t index) {
 void publish_bridge_state() {
   const mesh::Stats s = mesh::stats();
   JsonDocument doc;
-  if (s.gateway_rssi) {
-    doc["gateway_rssi"] = s.link_rssi ? s.link_rssi : s.gateway_rssi;
+  // The live link only: an advertisement's figure can be hours old, and Home Assistant would record
+  // it as current. The page shows that one with its age.
+  if (s.link_rssi) {
+    doc["gateway_rssi"] = s.link_rssi;
   } else {
     doc["gateway_rssi"] = nullptr;
   }
@@ -151,9 +154,8 @@ void publish_discovery() {
 // kLink is the session as it is, for the Mesh link sensor; kMesh is what the lights' and scenes'
 // availability follows (ha::MeshHold). True when the session went up or down.
 bool publish_link() {
-  const bool ready = mesh::ready();
-  const int8_t link = ready ? 1 : 0;
-  const int8_t held = g_hold.online(ready, millis()) ? 1 : 0;
+  const int8_t link = mesh::ready() ? 1 : 0;
+  const int8_t held = g_held ? 1 : 0;
   if (held != g_mesh) {
     g_mesh = held;
     publish(topics::kMesh, held ? "online" : "offline", true);
@@ -201,6 +203,9 @@ void on_message(char *topic, uint8_t *payload, unsigned int len) {
   if (!mesh::submit(c)) logerror("mqtt", "command on %s dropped", topic);
 }
 
+// The wait after a failed attempt: doubled each time, up to kRetryMaxMs.
+uint32_t next_retry() { return g_retry_ms * 2 >= kRetryMaxMs ? kRetryMaxMs : g_retry_ms * 2; }
+
 bool connect() {
   g_client.setServer(g_host, g_port);
   g_client.setBufferSize(kBufferBytes);
@@ -209,7 +214,7 @@ bool connect() {
   g_client.setCallback(on_message);
   if (!g_client.connect(kClientId, g_user, g_password, topics::kAvailability, 0, true, "offline")) {
     snprintf(g_state, sizeof g_state, "connect failed (state %d)", g_client.state());
-    logerror("mqtt", "%s:%u %s, retry in %us", g_host, g_port, g_state, (unsigned)(g_retry_ms / 1000));
+    logerror("mqtt", "%s:%u %s, retry in %us", g_host, g_port, g_state, (unsigned)(next_retry() / 1000));
     return false;
   }
   g_connections++;
@@ -219,7 +224,12 @@ bool connect() {
   g_client.subscribe(topics::kSceneSetFilter);
   g_client.subscribe(topics::kHaStatus);
   announce();
-  return g_client.connected();  // a write that failed while announcing has closed it: back off
+  if (!g_client.connected()) {  // a write that failed while announcing closed it
+    snprintf(g_state, sizeof g_state, "lost while announcing");
+    logerror("mqtt", "connection %s, retry in %us", g_state, (unsigned)(next_retry() / 1000));
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -236,6 +246,9 @@ void begin(const char *host, uint16_t port, const char *user, const char *passwo
 }
 
 void loop() {
+  // Every pass, MQTT up or not: a drop during an outage is held from when it happened, not from
+  // the reconnect.
+  g_held = g_hold.online(mesh::ready(), millis());
   if (g_host[0] == '\0' || !net::connected()) return;
 
   if (!g_client.connected()) {
@@ -251,7 +264,7 @@ void loop() {
     // Stamped after the attempt: one that burns its whole timeout must not find the window expired.
     g_last_attempt = millis();
     if (!ok) {
-      g_retry_ms = g_retry_ms * 2 >= kRetryMaxMs ? kRetryMaxMs : g_retry_ms * 2;
+      g_retry_ms = next_retry();
       return;
     }
     g_retry_ms = kRetryMinMs;
@@ -274,6 +287,7 @@ void loop() {
 void announce_again() { g_announce = true; }
 
 void retract(const Network &fresh) {
+  if (g_host[0] == '\0') return;  // MQTT is off: no broker to retract from, nothing to report
   char topic[128], uid[64];
   unsigned gone = 0;
   ha::each_gone(

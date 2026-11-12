@@ -148,17 +148,6 @@ inline bool parse_address(const char *s, uint8_t out[6]) {
   return n == 12;
 }
 
-// What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
-// radio delivers it). The network's own advertiser carries the network address straight after
-// the company id; each unit also advertises under its own address, with the network address
-// 12 bytes in and its unit id right after. Field meanings beyond those are unknown. Other devices
-// can repeat the network's payload (a TV did, casambi-bt-hass#53), so the board picks the network
-// by its address, as casambi-bt does, not by this.
-struct Advert {
-  bool network;  // the payload is the network's own
-  int16_t unit;  // the unit id a unit's advertisement names, -1 for the network's
-};
-
 // NimBLE holds an address least significant byte first; `network` is as written, first byte first.
 // Six bytes only: the address type does not matter.
 inline bool is_network_address(const uint8_t radio[6], const uint8_t network[6]) {
@@ -168,16 +157,23 @@ inline bool is_network_address(const uint8_t radio[6], const uint8_t network[6])
   return true;
 }
 
-inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network[6], Advert &out) {
+// What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
+// radio delivers it). The network's own advertiser carries the network address straight after
+// the company id; each unit also advertises under its own address, with the network address
+// 12 bytes in and its unit id right after. Field meanings beyond those are unknown. Other devices
+// can repeat the network's payload (a TV did, casambi-bt-hass#53), so the board picks the network
+// by its address, as casambi-bt does, not by this. `unit` is the id a unit's advertisement names,
+// -1 for the network's own.
+inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network[6], int16_t &unit) {
   if (len < 2 || md[0] != (kManufacturerId & 0xFF) || md[1] != (kManufacturerId >> 8)) return false;
   const uint8_t *p = md + 2;
   const size_t n = len - 2;
   if (n >= 6 && memcmp(p, network, 6) == 0) {
-    out = {true, -1};
+    unit = -1;
     return true;
   }
   if (n >= 19 && memcmp(p + 12, network, 6) == 0) {
-    out = {false, p[18]};
+    unit = p[18];
     return true;
   }
   return false;

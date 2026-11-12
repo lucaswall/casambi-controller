@@ -11,6 +11,7 @@
 #include "body_reader.h"
 #include "log.h"
 #include "network_doc.h"
+#include "timing.h"
 
 namespace casambi::cloud {
 namespace {
@@ -18,6 +19,9 @@ namespace {
 constexpr const char *kApi = "https://api.casambi.com";
 constexpr const char *kDeviceName = "casambi-controller";
 constexpr uint32_t kTimeoutMs = 15000;
+// The whole fetch, three requests and one per missing fixture type. Its last request can still
+// run two steps past it, ending well inside the loop watchdog's 180 s (kLoopStuckMs, mesh.cpp).
+constexpr uint32_t kFetchMs = 90000;
 
 // api.casambi.com chains to DigiCert Global Root G2 through GeoTrust TLS RSA CA G1, which expires
 // in 2027-11, and Mozilla stops trusting G2 for websites in 2029-04. DigiCert Global Root G3 and
@@ -97,15 +101,21 @@ ovfepEWFJqgejF0pW8hL2JpqA15w8oVPbEtoL8pU9ozaMv7Da4M/OMZ+
 // The firmware's own failures, outside HTTPClient's codes (-1 to -11).
 constexpr int kErrBadUrl = -100;
 constexpr int kErrUnreadable = -101;
+constexpr int kErrTooLong = -102;
 
 // One request, its JSON answer streamed through `filter` into `out`. HTTP/1.0 so the body is
 // never chunked: the parser reads the socket directly and never holds the whole ~45 KB answer.
-int request(NetworkClientSecure &tls, const char *method, const char *url, const char *body, const char *session,
-            const JsonDocument *filter, JsonDocument &out) {
+// Each step waits kTimeoutMs at most, and no longer than the fetch that began at `started` has left.
+int request(NetworkClientSecure &tls, uint32_t started, const char *method, const char *url, const char *body,
+            const char *session, const JsonDocument *filter, JsonDocument &out) {
+  const uint32_t spent = millis() - started;
+  if (spent >= kFetchMs) return kErrTooLong;
+  const uint32_t timeout = kFetchMs - spent < kTimeoutMs ? kFetchMs - spent : kTimeoutMs;
+  tls.setHandshakeTimeout(timeout < 1000 ? 1 : timeout / 1000);  // seconds; HTTPClient's do not cover it
   HTTPClient http;
   http.useHTTP10(true);
-  http.setTimeout(kTimeoutMs);
-  http.setConnectTimeout(kTimeoutMs);
+  http.setTimeout(timeout);
+  http.setConnectTimeout(timeout);
   if (!http.begin(tls, url)) return kErrBadUrl;
   http.setUserAgent(kDeviceName);
   if (body) http.addHeader("Content-Type", "application/json");
@@ -113,14 +123,18 @@ int request(NetworkClientSecure &tls, const char *method, const char *url, const
   const int code = body ? http.sendRequest(method, reinterpret_cast<uint8_t *>(const_cast<char *>(body)), strlen(body))
                         : http.sendRequest(method);
   if (code == HTTP_CODE_OK) {
-    BodyReader reader(http.getStream(), [] { delay(1); }, kTimeoutMs);
+    BodyReader reader(http.getStream(), [started] {
+      delay(1);
+      return !elapsed(millis(), started, kFetchMs);
+    }, timeout);
     const auto nesting = DeserializationOption::NestingLimit(kCloudNesting);
     const DeserializationError err = filter
         ? deserializeJson(out, reader, DeserializationOption::Filter(*filter), nesting)
         : deserializeJson(out, reader, nesting);
     if (err) {
-      logerror("cloud", "%s answer unreadable: %s", method, err.c_str());
       http.end();
+      if (elapsed(millis(), started, kFetchMs)) return kErrTooLong;
+      logerror("cloud", "%s answer unreadable: %s", method, err.c_str());
       return kErrUnreadable;
     }
   }
@@ -131,6 +145,10 @@ int request(NetworkClientSecure &tls, const char *method, const char *url, const
 // HTTPClient reports DNS, TCP, TLS and certificate failures alike as -1; the TLS client keeps
 // mbedTLS's reason. A reason of -1 is the core's own (TCP failure, handshake timeout): no text.
 void say(NetworkClientSecure &tls, char *why, size_t len, const char *what, int code) {
+  if (code == kErrTooLong) {
+    snprintf(why, len, "%s: the whole fetch took over %u s", what, (unsigned)(kFetchMs / 1000));
+    return;
+  }
   char tls_error[80] = "";
   if (code != HTTPC_ERROR_CONNECTION_REFUSED || tls.lastError(tls_error, sizeof tls_error) >= -1) tls_error[0] = '\0';
   snprintf(why, len, "%s (%d)%s%s", what, code, tls_error[0] ? ": " : "", tls_error);
@@ -152,14 +170,14 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
     return Result::Failed;
   }
 
+  const uint32_t started = millis();
   NetworkClientSecure tls;
   tls.setCACert(kRootCa);
-  tls.setHandshakeTimeout(kTimeoutMs / 1000);  // seconds; HTTPClient's timeouts do not cover it
   char url[160];
 
   JsonDocument idDoc;
   snprintf(url, sizeof url, "%s/network/uuid/%s", kApi, uuid);
-  int code = request(tls, "GET", url, nullptr, nullptr, nullptr, idDoc);
+  int code = request(tls, started, "GET", url, nullptr, nullptr, nullptr, idDoc);
   if (code != HTTP_CODE_OK) {
     say(tls, why, why_len, code == 404 ? "the cloud knows no network at this address" : "network lookup failed", code);
     return Result::Failed;
@@ -178,7 +196,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
   serializeJson(login, body, sizeof body);
   JsonDocument sessionDoc;
   snprintf(url, sizeof url, "%s/network/%s/session", kApi, id);
-  code = request(tls, "POST", url, body, nullptr, nullptr, sessionDoc);
+  code = request(tls, started, "POST", url, body, nullptr, nullptr, sessionDoc);
   if (code != HTTP_CODE_OK) {
     say(tls, why, why_len, code == 401 || code == 403 ? "the cloud refused the network password" : "login failed", code);
     return Result::Failed;
@@ -195,7 +213,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
   network_filter(filter);
   doc.clear();
   snprintf(url, sizeof url, "%s/network/%s/", kApi, id);
-  code = request(tls, "PUT", url, body, session, &filter, doc);
+  code = request(tls, started, "PUT", url, body, session, &filter, doc);
   if (code != HTTP_CODE_OK) {
     say(tls, why, why_len, code == 410 ? "the cloud says the network is gone" : "network download failed", code);
     return Result::Failed;
@@ -213,7 +231,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
   for (uint8_t i = 0; i < ntypes; i++) {
     JsonDocument fixture;
     snprintf(url, sizeof url, "%s/fixture/%u", kApi, types[i]);
-    code = request(tls, "GET", url, nullptr, nullptr, &fixtureFilter, fixture);
+    code = request(tls, started, "GET", url, nullptr, nullptr, &fixtureFilter, fixture);
     // A type the cloud does not have is final: its units are listed without a light. Anything else
     // fails the fetch, or the gap would be stored and every later check would answer UPTODATE.
     if (code == HTTP_CODE_NOT_FOUND) {

@@ -141,6 +141,14 @@ inline LightKind light_kind(const FixtureType &t) {
   return LightKind::None;
 }
 
+// Whether a light command for this unit and channel (-1: the whole unit) can be sent: exactly the
+// ones plan_light makes an action of.
+inline bool is_light(const Network &n, uint8_t id, int channel) {
+  const int i = n.unit_index(id);
+  const FixtureType *t = i >= 0 ? n.type_of(n.units[i]) : nullptr;
+  return t && light_kind(*t) != LightKind::None && channel < count_controls(*t, ControlType::Dimmer);
+}
+
 // Brightness on Home Assistant's 0..255 scale from a control of any width, and back.
 inline uint8_t to_brightness(uint32_t value, uint8_t length) {
   if (length >= 8) return static_cast<uint8_t>(value >> (length - 8));

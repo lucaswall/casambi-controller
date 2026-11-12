@@ -197,21 +197,19 @@ void test_addresses_parse_in_either_form() {
 void test_adverts_tell_the_network_from_its_units() {
   const uint8_t net[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x01};
   uint8_t md[32];
-  Advert a{};
+  int16_t unit = 0;
   size_t n = unhex("c30300005e0053010b", md);  // the network's own: address and protocol
-  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
-  TEST_ASSERT_TRUE(a.network);
-  TEST_ASSERT_EQUAL_INT16(-1, a.unit);
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, unit));
+  TEST_ASSERT_EQUAL_INT16(-1, unit);
   n = unhex("c30300005e0053101fba0032000000005e005301", md);  // cut before the unit id
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
   n = unhex("c30300005e0053101fba0032000000005e005301142b0000f2", md);
-  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
-  TEST_ASSERT_FALSE(a.network);
-  TEST_ASSERT_EQUAL_INT16(20, a.unit);
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, unit));
+  TEST_ASSERT_EQUAL_INT16(20, unit);
   n = unhex("c3030102030405060b", md);  // another network
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
   n = unhex("4c0000005e0053010b", md);  // another company
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
 }
 
 void test_the_network_is_recognised_by_its_address() {

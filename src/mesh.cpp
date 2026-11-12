@@ -11,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "advert_table.h"
 #include "casambi_crypto.h"
 #include "casambi_protocol.h"
 #include "ecdh.h"
@@ -63,7 +64,8 @@ constexpr uint32_t kSettleQuietMs = 150;
 constexpr uint8_t kDesyncAfter = 8;  // packets in a row failing their MAC: the keys no longer match
 constexpr uint32_t kStackBytes = 12288;
 // The main loop restarts the board when this task stops, and this task does the same for the loop.
-// Longer than the slowest thing the loop does on purpose, a cloud fetch of a few bounded requests.
+// Longer than the slowest thing the loop does on purpose: a cloud fetch, 90 s and the overrun of
+// its last request at most (cloud.cpp).
 constexpr uint32_t kLoopStuckMs = 180000;
 // Above the loop task's 1 so a busy web request cannot starve the session; it blocks on its
 // queues almost all the time. Core 1, away from the WiFi and Bluetooth host tasks on core 0.
@@ -73,16 +75,6 @@ constexpr BaseType_t kCore = 1;
 struct Rx {
   uint16_t len;
   uint8_t data[kRxMax];
-};
-
-struct AdvSlot {
-  char text[18];
-  int8_t rssi;
-  int16_t unit;
-  bool network;
-  bool connectable;
-  bool used;
-  uint32_t seen;
 };
 
 Network *g_net = nullptr;
@@ -191,43 +183,30 @@ bool fail(const char *fmt, ...) {
   return false;
 }
 
-// Under g_stats_lock. A full table gives up its oldest unit; the network's own row stays.
-AdvSlot *slot_for(const char *text, uint32_t now) {
-  for (AdvSlot &s : g_adv) {
-    if (s.used && strcmp(s.text, text) == 0) return &s;
-  }
-  AdvSlot *oldest = nullptr;
-  for (AdvSlot &s : g_adv) {
-    if (!s.used) return &s;
-    if (!s.network && (!oldest || now - s.seen > now - oldest->seen)) oldest = &s;
-  }
-  return oldest;
-}
-
 class ScanCallbacks : public NimBLEScanCallbacks {
   // Everything is read from d before the lock: release_scan() frees d once the scan stops.
   void onResult(const NimBLEAdvertisedDevice *d) override {
     const NimBLEAddress address = d->getAddress();
     const bool exact = is_network_address(address.getVal(), g_address);
     const std::string md = d->haveManufacturerData() ? d->getManufacturerData() : std::string();
-    Advert a{false, -1};
-    const bool casambi = parse_advert(reinterpret_cast<const uint8_t *>(md.data()), md.size(), g_address, a);
+    int16_t unit = -1;
+    const bool casambi = parse_advert(reinterpret_cast<const uint8_t *>(md.data()), md.size(), g_address, unit);
     if (!exact && !casambi) return;
     const int8_t rssi = d->getRSSI();
     const bool connectable = d->isConnectable();
     const std::string text = address.toString();
     const uint32_t now = millis();
     std::lock_guard<std::mutex> hold(g_stats_lock);
-    if (AdvSlot *slot = slot_for(text.c_str(), now)) {
+    if (AdvSlot *slot = slot_for(g_adv, text.c_str(), now)) {
       snprintf(slot->text, sizeof slot->text, "%s", text.c_str());
       slot->rssi = rssi;
-      slot->unit = a.unit;
+      slot->unit = unit;
       slot->network = exact;
       slot->connectable = connectable;
       slot->used = true;
       slot->seen = now;
     }
-    if (exact) {  // the configured address, as casambi-bt connects: never a payload match (see Advert)
+    if (exact) {  // the configured address, as casambi-bt connects: never a payload match (see parse_advert)
       g_stats.gateway_rssi = rssi;
       if (connectable) {
         g_target = address;
@@ -245,19 +224,19 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     g_ready = false;
   }
 
-  // Accepted with the gateway's interval and latency but our timeout. A refusal (0x3B) has never
-  // met a Casambi unit, and nRF5's ble_conn_params ends a link whose requests keep failing. NimBLE
-  // answers a link-layer request with the client's parameters and applies an L2CAP one from *p,
-  // a writable local in ble_l2cap_sig_update_req_rx, so both are set.
+  // Accepted with the gateway's interval and latency, and our timeout when it is longer. A refusal
+  // (0x3B) has never met a Casambi unit, and nRF5's ble_conn_params ends a link whose requests keep
+  // failing. NimBLE answers a link-layer request with the client's parameters and applies an L2CAP
+  // one from *p, a writable local in ble_l2cap_sig_update_req_rx, so both are set.
   bool onConnParamsUpdateRequest(NimBLEClient *client, const ble_gap_upd_params *p) override {
     {
       std::lock_guard<std::mutex> hold(g_stats_lock);
       g_stats.param_requests++;
       g_stats.last_request = {p->itvl_min, p->itvl_max, p->latency, p->supervision_timeout};
     }
-    uint16_t timeout = p->supervision_timeout > kSupervision ? p->supervision_timeout : kSupervision;
-    // A timeout must exceed (1 + latency) x interval x 2; a request where ours would not keeps its own.
-    if (timeout * 4u <= (1u + p->latency) * p->itvl_max) timeout = p->supervision_timeout;
+    // The longer of the two: a timeout must exceed (1 + latency) x interval x 2, so a request that
+    // met that rule still does.
+    const uint16_t timeout = p->supervision_timeout > kSupervision ? p->supervision_timeout : kSupervision;
     client->setConnectionParams(p->itvl_min, p->itvl_max, p->latency, timeout);
     const_cast<ble_gap_upd_params *>(p)->supervision_timeout = timeout;
     return true;
@@ -296,10 +275,16 @@ void idle(uint32_t ms) {
 
 void hang_up() {
   g_ready = false;
+  // On a bad link the disconnect can take a whole supervision timeout, the gateway's when it asked
+  // for a longer one, and NimBLE refuses the next connect until it lands, even one an earlier call
+  // stopped waiting for.
+  uint32_t timeout = kSupervision;
+  if (g_client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE) {
+    const uint16_t in_force = g_client->getConnInfo().getConnTimeout();
+    if (in_force > timeout) timeout = in_force;
+  }
   if (g_client->isConnected()) g_client->disconnect();
-  // On a bad link the disconnect can take a whole supervision timeout, and NimBLE refuses the next
-  // connect until it lands, even one an earlier call stopped waiting for.
-  const uint32_t start = millis(), limit = kSupervision * 10u + 1000u;
+  const uint32_t start = millis(), limit = timeout * 10u + 1000u;
   while (g_client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE && !elapsed(millis(), start, limit)) {
     beat();
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -414,8 +399,7 @@ bool connect() {
   const uint32_t start = millis();
   if (!g_client->connect(target, true, false, true)) {
     const int err = g_client->getLastError();
-    return fail("connect to %s: %s (0x%x) after %ums", target.toString().c_str(), error_name(err), err,
-                (unsigned)(millis() - start));
+    return fail("connect failed (0x%x) after %ums: %s", err, (unsigned)(millis() - start), error_name(err));
   }
   NimBLERemoteService *svc = g_client->getService(NimBLEUUID(kServiceUuid));
   g_chr = svc ? svc->getCharacteristic(NimBLEUUID(kAuthCharUuid)) : nullptr;
@@ -426,7 +410,7 @@ bool connect() {
   }
   if (!g_chr && (g_link_lost || !g_client->isConnected())) {
     const int reason = g_disconnect_reason;
-    return fail("the link dropped during service discovery: %s (0x%x)", error_name(reason), reason);
+    return fail("the link dropped during service discovery (0x%x): %s", reason, error_name(reason));
   }
   if (!g_chr) return fail("connected, but the gateway has no Casambi characteristic");
   read_conn_info();
@@ -792,6 +776,7 @@ void begin(Network *network, const uint8_t address[6]) {
   g_net = network;
   memcpy(g_address, address, 6);
   g_stats.gateway_unit = -1;
+  g_loop_beat = millis();  // called from the loop, possibly after a long cloud fetch
   g_rx = xQueueCreate(kRxDepth, sizeof(Rx));
   g_cmd = xQueueCreate(kCmdDepth, sizeof(Command));
   NimBLEDevice::init("casambi-controller");
