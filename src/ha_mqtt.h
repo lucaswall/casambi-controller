@@ -1,6 +1,6 @@
 #pragma once
-// The network as Home Assistant devices over MQTT discovery: lights, channels, scenes and the
-// bridge's link diagnostics; commands come back on the set topics (include/topics.h).
+// The network as Home Assistant devices over MQTT discovery: lights, readings, groups, scenes and
+// the bridge's diagnostics; commands come back on the set topics (include/topics.h).
 
 #include <cstdint>
 
@@ -14,7 +14,7 @@ void begin(const char *host, uint16_t port, const char *user, const char *passwo
 void loop();
 // The network was (re)loaded: discovery and states go out again on the next loop.
 void announce_again();
-// Removes from Home Assistant the lights and scenes that fresh, the revision about to load, lacks.
+// Removes from Home Assistant the entities that fresh, the revision about to load, lacks.
 void retract(const Network &fresh);
 
 const char *state();      // "connected", "off", or why the last attempt failed

@@ -139,6 +139,12 @@ void test_is_on_needs_the_flag_and_a_level() {
   TEST_ASSERT_FALSE(unit_is_on(unit(1, {0x02, 0x00}), t));
   TEST_ASSERT_TRUE(unit_is_on(unit(1, {0x01}), relay()));
   TEST_ASSERT_FALSE(unit_is_on(unit(1, {0x00}), relay()));
+  // Several dimmers: any one lit, as each channel's light reads, not one chosen channel.
+  TEST_ASSERT_TRUE(unit_is_on(unit(3, {0x00, 0x20}), two_channel()));
+  TEST_ASSERT_TRUE(unit_is_on(unit(3, {0x20, 0x00}), two_channel()));
+  TEST_ASSERT_FALSE(unit_is_on(unit(3, {0x00, 0x00}), two_channel()));
+  TEST_ASSERT_FALSE(unit_is_on(unit(3, {0x00, 0x20}, false), two_channel()));
+  TEST_ASSERT_TRUE(unit_is_on(unit(9, {0x63, 0, 0}), battery_switch()));  // nothing to light: the flag
 }
 
 void test_brightness_preserves_read_only_bits() {
@@ -340,6 +346,52 @@ void test_reached_a_state_compares_every_light_control() {
   TEST_ASSERT_FALSE(reached(unit(12, {0x22, 0x02}), ted(), dim));
 }
 
+// casambi-bt's setLevel and turnOn on a Group, or on None (every unit), as casambi-bt-hass's group
+// lights call them.
+void test_a_group_or_every_unit_is_one_level_operation() {
+  Action a = plan_group(TargetKind::Group, 3, {true, -1});
+  TEST_ASSERT_TRUE(a.valid);
+  TEST_ASSERT_FALSE(a.state);
+  TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
+  TEST_ASSERT_EQUAL_UINT16(0x0302, a.target.code());
+  TEST_ASSERT_EQUAL_UINT8(2, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x05, a.payload[1]);
+  TEST_ASSERT_EQUAL(Expect::Kind::On, expect_of(a).kind);
+  a = plan_group(TargetKind::Group, 3, {true, 128});
+  TEST_ASSERT_EQUAL_UINT8(1, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0x80, a.payload[0]);
+  const Expect level = expect_of(a);
+  TEST_ASSERT_EQUAL(Expect::Kind::Level, level.kind);
+  TEST_ASSERT_EQUAL_UINT8(128, level.level);
+  a = plan_group(TargetKind::All, 0, {false, -1});
+  TEST_ASSERT_EQUAL_UINT16(0, a.target.code());
+  TEST_ASSERT_EQUAL_UINT8(1, a.len);
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  TEST_ASSERT_EQUAL(Expect::Kind::Off, expect_of(a).kind);
+  a = plan_group(TargetKind::All, 0, {true, 0});
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[0]);
+  TEST_ASSERT_EQUAL(Expect::Kind::Off, expect_of(a).kind);
+}
+
+static Unit ted_at(uint8_t level, bool on = true) {
+  Unit u = unit(12, {0x02, 0x00}, on);  // overheat 2
+  set_bits(u.raw, 2, 2, 8, level);
+  return u;
+}
+
+void test_reached_a_level_within_two_steps() {
+  const Expect e = expect_of(plan_group(TargetKind::Group, 3, {true, 200}));
+  for (uint8_t level : {198, 199, 200, 201, 202}) TEST_ASSERT_TRUE(reached(ted_at(level), ted(), e));
+  TEST_ASSERT_FALSE(reached(ted_at(197), ted(), e));
+  TEST_ASSERT_FALSE(reached(ted_at(203), ted(), e));
+  TEST_ASSERT_FALSE(reached(ted_at(200, false), ted(), e));
+  // Without exactly one dimmer there is no single level to compare: on is enough.
+  TEST_ASSERT_TRUE(reached(unit(3, {0x10, 0x20}), two_channel(), e));
+  TEST_ASSERT_FALSE(reached(unit(3, {0x10, 0x20}, false), two_channel(), e));
+  TEST_ASSERT_TRUE(reached(unit(4, {0x01}), relay(), e));
+}
+
 void test_scene_recall() {
   const Action a = plan_scene(11);
   TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
@@ -373,5 +425,7 @@ int main() {
   RUN_TEST(test_what_a_command_should_leave_reported);
   RUN_TEST(test_reached_off_and_on);
   RUN_TEST(test_reached_a_state_compares_every_light_control);
+  RUN_TEST(test_a_group_or_every_unit_is_one_level_operation);
+  RUN_TEST(test_reached_a_level_within_two_steps);
   return UNITY_END();
 }

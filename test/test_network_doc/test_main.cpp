@@ -20,7 +20,11 @@ static const char *kCloud = R"({
   "network": {
     "id": "abcdefghijklmnopqrstuvwxyz012345", "name": "Test", "revision": 160, "protocolVersion": 11,
     "uuid": "000000000000", "grade": 1, "photos": [{"big": "blob"}],
-    "grid": {"cells": [{"cells": [{"cells": [{"cells": [{"layers": [[1]]}]}]}]}]},
+    "grid": {"cells": [{"cells": [{"cells": [{"cells": [{"layers": [[1]]}]}]}]},
+      {"type": 2, "groupID": 3, "name": "Hall", "position": 1, "cells": [
+        {"type": 1, "unit": 12, "position": 0}, {"type": 1, "unit": 99},
+        {"type": 3, "cells": [{"type": 1, "unit": 33}]}, {"type": 1, "unit": 3}]},
+      {"type": 2, "groupID": 7, "name": "Garden", "cells": [{"type": 1, "unit": 33}]}]},
     "keyStore": {"revision": 4, "nextKeyID": 4, "keys": [
       {"id": 3, "type": 0, "role": 1, "name": "visitor", "key": "00112233445566778899aabbccddeeff"},
       {"id": 2, "type": 0, "role": 3, "name": "manager", "key": "303132333435363738393a3b3c3d3e3f"},
@@ -81,6 +85,8 @@ void test_filter_keeps_only_what_is_used() {
   TEST_ASSERT_NULL(strstr(out.c_str(), "settings"));
   TEST_ASSERT_NULL(strstr(out.c_str(), "address"));
   TEST_ASSERT_NULL(strstr(out.c_str(), "icon"));
+  TEST_ASSERT_NULL(strstr(out.c_str(), "position"));
+  TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"groupID\":3"));
   TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"keyStore\""));
   TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"status\":\"FETCHED\""));
 }
@@ -172,6 +178,63 @@ void test_fixture_ids_above_16_bits_stay_whole() {
   TEST_ASSERT_EQUAL_UINT32(0, net.units[net.unit_index(33)].type_id);
 }
 
+static uint64_t bit_of(uint8_t unit) { return uint64_t{1} << net.unit_index(unit); }
+
+// casambi-bt's reading: top-level cells of type 2 are groups, their type-1 cells name units.
+void test_groups_keep_only_their_known_units() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(2, net.ngroups);
+  TEST_ASSERT_EQUAL_UINT8(0, net.groups_skipped);
+  const Group &hall = net.groups[net.group_index(3)];
+  TEST_ASSERT_EQUAL_STRING("Hall", hall.name);
+  TEST_ASSERT_EQUAL_HEX64(bit_of(12) | bit_of(3), hall.members);  // not 99, unknown, nor 33, nested
+  TEST_ASSERT_EQUAL_HEX64(bit_of(33), net.groups[net.group_index(7)].members);
+  TEST_ASSERT_EQUAL_INT(-1, net.group_index(4));
+}
+
+static JsonObject add_group(JsonDocument &doc, int id) {
+  JsonObject g = doc["network"]["grid"]["cells"].add<JsonObject>();
+  g["type"] = 2;
+  g["groupID"] = id;
+  g["name"] = "Group";
+  JsonObject member = g["cells"].add<JsonObject>();
+  member["type"] = 1;
+  member["unit"] = 12;
+  return g;
+}
+
+void test_groups_that_do_not_fit_are_skipped_not_fatal() {
+  JsonDocument doc;
+  stored(doc);
+  doc["network"]["grid"]["cells"].clear();
+  for (int id = 1; id <= kMaxGroups + 1; id++) add_group(doc, id);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(kMaxGroups, net.ngroups);
+  TEST_ASSERT_EQUAL_UINT8(1, net.groups_skipped);
+  TEST_ASSERT_EQUAL_INT(-1, net.group_index(kMaxGroups + 1));
+
+  doc["network"]["grid"]["cells"].clear();
+  add_group(doc, 0);
+  add_group(doc, 256);
+  add_group(doc, 5);
+  add_group(doc, 5);  // a second entity with the same unique id
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(1, net.ngroups);
+  TEST_ASSERT_EQUAL_UINT8(5, net.groups[0].id);
+  TEST_ASSERT_EQUAL_UINT8(3, net.groups_skipped);
+}
+
+void test_no_grid_means_no_groups() {
+  JsonDocument doc;
+  stored(doc);
+  doc["network"].remove("grid");
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(0, net.ngroups);
+  TEST_ASSERT_EQUAL_UINT8(3, net.nunits);
+}
+
 void test_refusals() {
   JsonDocument doc;
   stored(doc);
@@ -221,11 +284,13 @@ void test_long_names_are_cut_between_characters() {
   doc["network"]["units"][1]["name"] = a47 + "\xE2\x82\xAC";           // 3 bytes
   doc["network"]["scenes"][0]["name"] = a45 + "\xF0\x9F\x98\x80" "b";  // 4 bytes
   doc["network"]["scenes"][1]["name"] = a46 + "\xC3\xB3";               // fits exactly
+  doc["network"]["grid"]["cells"][1]["name"] = a47 + "\xE2\x82\xAC";
   TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
   TEST_ASSERT_EQUAL_STRING(a47.c_str(), net.units[0].name);
   TEST_ASSERT_EQUAL_STRING(a47.c_str(), net.units[1].name);
   TEST_ASSERT_EQUAL_STRING(a45.c_str(), net.scenes[0].name);
   TEST_ASSERT_EQUAL_STRING((a46 + "\xC3\xB3").c_str(), net.scenes[1].name);
+  TEST_ASSERT_EQUAL_STRING(a47.c_str(), net.groups[0].name);
 }
 
 // casambi-bt upper-cases the type before matching it.
@@ -264,6 +329,9 @@ int main() {
   RUN_TEST(test_fixture_controls);
   RUN_TEST(test_missing_fixture_types_are_listed_once);
   RUN_TEST(test_fixture_ids_above_16_bits_stay_whole);
+  RUN_TEST(test_groups_keep_only_their_known_units);
+  RUN_TEST(test_groups_that_do_not_fit_are_skipped_not_fatal);
+  RUN_TEST(test_no_grid_means_no_groups);
   RUN_TEST(test_refusals);
   RUN_TEST(test_the_stored_form_round_trips);
   RUN_TEST(test_fixture_usable_checks_one_definition);

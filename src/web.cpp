@@ -253,6 +253,8 @@ void send_status() {
   net["revision"] = g_network->revision;
   net["protocol"] = g_network->protocol;
   net["units"] = g_network->nunits;
+  net["groups"] = g_network->ngroups;
+  net["groups_skipped"] = g_network->groups_skipped;
   net["cloud"] = g_hooks.cloud_status();
   const int64_t age = g_hooks.cloud_age_s();
   number_or_null(net["cloud_age_s"], age >= 0, age);
@@ -289,6 +291,29 @@ void send_status() {
           }
         }
       }
+    }
+  }
+  // All lights first, then each group, as Home Assistant reads them.
+  JsonArray groups = doc["groups"].to<JsonArray>();
+  {
+    mesh::ModelLock hold;
+    for (int g = -1; g < g_network->ngroups; g++) {
+      const GroupLight l = group_light(*g_network, g_network->members(g));
+      JsonObject o = groups.add<JsonObject>();
+      if (g < 0) {
+        o["id"] = "all";
+        o["name"] = "All lights";
+      } else {
+        o["id"] = g_network->groups[g].id;
+        o["name"] = g_network->groups[g].name;
+      }
+      o["lights"] = l.lights;
+      o["lights_on"] = l.on;
+      o["dims"] = l.dims;
+      o["reported"] = l.reported;
+      o["online"] = l.online;
+      o["on"] = l.on > 0;
+      if (l.dims && l.on) o["brightness"] = l.brightness;
     }
   }
   JsonArray scenes = doc["scenes"].to<JsonArray>();
@@ -453,6 +478,11 @@ bool is_scene(uint8_t id) {
   return g_network->scene_index(id) >= 0;
 }
 
+bool has_group(uint8_t id) {
+  mesh::ModelLock hold;
+  return g_network->group_index(id) >= 0;
+}
+
 void light() {
   if (!same_origin()) return;
   long id = 0, ch = -1, brightness = -1;
@@ -474,6 +504,34 @@ void light() {
   c.kind = Command::Kind::Light;
   c.id = static_cast<uint8_t>(id);
   c.channel = static_cast<int8_t>(ch);
+  c.light = {state == "on", static_cast<int16_t>(brightness)};
+  c.at_ms = millis();
+  queued(mesh::submit(c));
+}
+
+// A Casambi group by its id, or "all": one operation on the mesh.
+void group() {
+  if (!same_origin()) return;
+  const bool all = server.arg("id") == "all";
+  long id = 0, brightness = -1;
+  if ((!all && !arg_int("id", 1, 255, id)) ||
+      (server.hasArg("brightness") && !arg_int("brightness", 0, 255, brightness))) {
+    reply(400, "id 1-255 or all, and brightness 0-255, please\n");
+    return;
+  }
+  const String state = server.arg("state");
+  if (state != "on" && state != "off") {
+    reply(400, "state must be on or off\n");
+    return;
+  }
+  if (!all && !has_group(static_cast<uint8_t>(id))) {
+    reply(404, "no such group\n");
+    return;
+  }
+  Command c{};
+  c.kind = all ? Command::Kind::All : Command::Kind::Group;
+  c.id = static_cast<uint8_t>(id);
+  c.channel = -1;
   c.light = {state == "on", static_cast<int16_t>(brightness)};
   c.at_ms = millis();
   queued(mesh::submit(c));
@@ -530,6 +588,7 @@ void start() {
   server.on("/log", HTTP_GET, [] { send_log(false); });
   server.on("/errors", HTTP_GET, [] { send_log(true); });
   server.on("/api/light", HTTP_POST, light);
+  server.on("/api/group", HTTP_POST, group);
   server.on("/api/scene", HTTP_POST, scene);
   server.on("/api/reconnect", HTTP_POST, [] {
     if (!same_origin()) return;

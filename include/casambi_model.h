@@ -14,6 +14,7 @@ namespace casambi {
 constexpr uint8_t kMaxUnits = 64;
 constexpr uint8_t kMaxTypes = 16;
 constexpr uint8_t kMaxScenes = 32;
+constexpr uint8_t kMaxGroups = 32;
 constexpr uint8_t kMaxControls = 8;
 constexpr uint8_t kMaxState = 8;
 constexpr size_t kNameLen = 49;
@@ -68,6 +69,12 @@ struct Scene {
   char name[kNameLen];
 };
 
+struct Group {
+  uint8_t id;
+  char name[kNameLen];
+  uint64_t members;  // bit i: units[i]
+};
+
 struct Network {
   char id[kNetworkIdLen];
   char name[kNameLen];
@@ -82,8 +89,17 @@ struct Network {
   uint8_t nunits;
   Scene scenes[kMaxScenes];
   uint8_t nscenes;
+  Group groups[kMaxGroups];
+  uint8_t ngroups;
+  uint8_t groups_skipped;  // past kMaxGroups, or with an id outside 1..255 or taken
 
   const FixtureType *type_of(const Unit &u) const { return u.type >= 0 ? &types[u.type] : nullptr; }
+
+  // Bit i: units[i]. A group's index, or -1 for every unit.
+  uint64_t members(int group) const {
+    if (group >= 0) return groups[group].members;
+    return nunits >= 64 ? ~uint64_t{0} : (uint64_t{1} << nunits) - 1;
+  }
 
   int unit_index(uint8_t device_id) const {
     for (uint8_t i = 0; i < nunits; i++) {
@@ -95,6 +111,13 @@ struct Network {
   int scene_index(uint8_t id) const {
     for (uint8_t i = 0; i < nscenes; i++) {
       if (scenes[i].id == id) return i;
+    }
+    return -1;
+  }
+
+  int group_index(uint8_t id) const {
+    for (uint8_t i = 0; i < ngroups; i++) {
+      if (groups[i].id == id) return i;
     }
     return -1;
   }
@@ -180,15 +203,61 @@ inline void default_state(const FixtureType &t, uint8_t out[kMaxState]) {
 }
 
 // What the mesh means by "on", per casambi-bt: the unit's on flag, and for a dimmer a non-zero
-// level, for a switch its on/off control.
+// level, for a switch its on/off control. With several dimmers casambi-bt reads its last one; here
+// any lit one counts, as each channel's light reads it.
 inline bool unit_is_on(const Unit &u, const FixtureType &t) {
   if (const Control *c = nth_control(t, ControlType::OnOff, 0)) {
     return u.on && get_bits(u.raw, t.state_len, c->offset, c->length) != 0;
   }
-  if (const Control *c = nth_control(t, ControlType::Dimmer, 0)) {
-    return u.on && get_bits(u.raw, t.state_len, c->offset, c->length) != 0;
+  bool lit = count_controls(t, ControlType::Dimmer) == 0;
+  for (uint8_t i = 0; const Control *c = nth_control(t, ControlType::Dimmer, i); i++) {
+    lit |= get_bits(u.raw, t.state_len, c->offset, c->length) != 0;
   }
-  return u.on;
+  return u.on && lit;
+}
+
+// --- groups as lights ------------------------------------------------------------------------
+
+// Units as one light, by Home Assistant's own group-light rules: on when any member is, at the
+// mean level of those that are, available when any member is. A member's level is its dimmer's, a
+// multi-channel unit's highest channel's (on, as each channel's light is, at any non-zero level),
+// and 255 for an on/off light. Members without a light are left out.
+struct GroupLight {
+  uint8_t lights;
+  uint8_t on;
+  uint8_t brightness;  // 0 while none is on
+  bool online;
+  bool reported;  // a member has a state since boot
+  bool dims;
+};
+
+inline GroupLight group_light(const Network &n, uint64_t members) {
+  GroupLight g{};
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < n.nunits; i++) {
+    const Unit &u = n.units[i];
+    const FixtureType *t = n.type_of(u);
+    const LightKind kind = t ? light_kind(*t) : LightKind::None;
+    if (!(members >> i & 1) || kind == LightKind::None) continue;
+    g.lights++;
+    g.online |= u.online;
+    g.reported |= u.reported;
+    g.dims |= kind != LightKind::OnOff;
+    bool on = unit_is_on(u, *t);
+    uint8_t level = 255;
+    for (uint8_t ch = 0; kind != LightKind::OnOff && ch < count_controls(*t, ControlType::Dimmer); ch++) {
+      const Control *c = nth_control(*t, ControlType::Dimmer, ch);
+      const uint8_t b = to_brightness(get_bits(u.raw, t->state_len, c->offset, c->length), c->length);
+      level = ch == 0 || b > level ? b : level;
+    }
+    if (kind == LightKind::Channels) on = level > 0;
+    if (on) {
+      g.on++;
+      sum += level;
+    }
+  }
+  if (g.on) g.brightness = static_cast<uint8_t>((sum + g.on / 2) / g.on);
+  return g;
 }
 
 // --- read-only controls ----------------------------------------------------------------------
@@ -302,6 +371,14 @@ inline Action plan_light(const Unit &u, const FixtureType &t, int channel, const
 
 inline Action plan_scene(uint8_t scene_id) { return set_level({TargetKind::Scene, scene_id}, 0xFF); }
 
+// A group, or every unit (TargetKind::All), in one operation: casambi-bt's setLevel and turnOn,
+// as casambi-bt-hass's group lights call them.
+inline Action plan_group(TargetKind kind, uint8_t group_id, const LightCommand &cmd) {
+  const Target target{kind, kind == TargetKind::All ? uint8_t{0} : group_id};
+  if (!cmd.on || cmd.brightness == 0) return set_level(target, 0);
+  return cmd.brightness < 0 ? turn_on(target) : set_level(target, static_cast<uint8_t>(cmd.brightness));
+}
+
 // The local echo of a sent state. The on flag follows what was asked: the mesh will say so in
 // its own report a moment later, and until then the light should not read as off.
 inline void apply_sent_state(Unit &u, const FixtureType &t, const Action &a) {
@@ -323,24 +400,40 @@ inline void apply_sent_state(Unit &u, const FixtureType &t, const Action &a) {
 
 // What a sent light command should make the unit report.
 struct Expect {
-  enum class Kind : uint8_t { Off, On, State } kind;
+  enum class Kind : uint8_t { Off, On, State, Level } kind;
   uint8_t state[kMaxState];
+  uint8_t level;
 };
 
 inline Expect expect_of(const Action &a) {
-  Expect e{Expect::Kind::State, {}};
+  Expect e{Expect::Kind::State, {}, 0};
   if (a.op == OpCode::SetState) {
     memcpy(e.state, a.payload, kMaxState);
+  } else if (a.payload[0] == 0) {
+    e.kind = Expect::Kind::Off;
+  } else if (a.len == 1) {
+    e.kind = Expect::Kind::Level;
+    e.level = a.payload[0];
   } else {
-    e.kind = a.payload[0] == 0 ? Expect::Kind::Off : Expect::Kind::On;
+    e.kind = Expect::Kind::On;
   }
   return e;
 }
+
+// A level reaches a unit through its own scaling onto its dimmer's width: a step or two either way
+// is the level asked for.
+constexpr int kLevelSlack = 2;
 
 // Read-only controls are left out: an overheat flag can change under any command.
 inline bool reached(const Unit &u, const FixtureType &t, const Expect &e) {
   if (e.kind == Expect::Kind::Off) return !unit_is_on(u, t);
   if (e.kind == Expect::Kind::On) return unit_is_on(u, t);
+  if (e.kind == Expect::Kind::Level) {
+    if (count_controls(t, ControlType::Dimmer) != 1) return unit_is_on(u, t);  // no one level to compare
+    const Control *c = nth_control(t, ControlType::Dimmer, 0);
+    const int level = to_brightness(get_bits(u.raw, t.state_len, c->offset, c->length), c->length);
+    return unit_is_on(u, t) && level - e.level <= kLevelSlack && e.level - level <= kLevelSlack;
+  }
   for (uint8_t i = 0; i < t.controls; i++) {
     const Control &c = t.control[i];
     if ((c.type == ControlType::Dimmer || c.type == ControlType::OnOff) &&

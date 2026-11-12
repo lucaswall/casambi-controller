@@ -5,7 +5,8 @@
 // fetched once runs without the internet.
 //
 //   {"network": {id, name, revision, protocolVersion, keyStore: {keys: [{id, type, role, key}]},
-//                units: [{deviceID, uuid, name, type, firmware}], scenes: [{sceneID, name}]},
+//                units: [{deviceID, uuid, name, type, firmware}], scenes: [{sceneID, name}],
+//                grid: {cells: [{type, groupID, name, cells: [{type, unit}]}]}},
 //    "fixtures": [{id, model, stateLength, controls: [{type, offset, length, default, readonly}]}]}
 //
 // The keys are the network's credentials. The document never leaves the board; nothing serves
@@ -45,6 +46,13 @@ inline void network_filter(JsonDocument &f) {
   JsonObject scene = n["scenes"].add<JsonObject>();
   scene["sceneID"] = true;
   scene["name"] = true;
+  JsonObject cell = n["grid"]["cells"].add<JsonObject>();
+  cell["type"] = true;
+  cell["groupID"] = true;
+  cell["name"] = true;
+  JsonObject member = cell["cells"].add<JsonObject>();
+  member["type"] = true;
+  member["unit"] = true;
   f["status"] = true;
 }
 
@@ -190,6 +198,26 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
     Scene &scene = out.scenes[out.nscenes++];
     scene.id = static_cast<uint8_t>(id);
     doc_detail::copy(scene.name, sizeof scene.name, s["name"] | "");
+  }
+
+  // As casambi-bt reads the grid: a top-level cell of type 2 is a group, and its cells of type 1
+  // name its units; anything else in it is passed over. A group that does not fit is no reason to
+  // refuse the network.
+  for (JsonObjectConst c : n["grid"]["cells"].as<JsonArrayConst>()) {
+    if ((c["type"] | 0) != 2) continue;
+    const int id = c["groupID"] | -1;
+    if (id < 1 || id > 255 || out.group_index(static_cast<uint8_t>(id)) >= 0 || out.ngroups == kMaxGroups) {
+      if (out.groups_skipped < 255) out.groups_skipped++;
+      continue;
+    }
+    Group &g = out.groups[out.ngroups++];
+    g.id = static_cast<uint8_t>(id);
+    doc_detail::copy(g.name, sizeof g.name, c["name"] | "");
+    for (JsonObjectConst m : c["cells"].as<JsonArrayConst>()) {
+      const int unit = m["unit"] | -1;
+      const int i = (m["type"] | 0) == 1 && unit >= 0 && unit <= 255 ? out.unit_index(static_cast<uint8_t>(unit)) : -1;
+      if (i >= 0) g.members |= uint64_t{1} << i;
+    }
   }
   return nullptr;
 }

@@ -151,6 +151,10 @@ bool g_logged_config = false;
 bool g_logged_client = false;
 bool g_logged_stream = false;
 Confirmations g_confirm;
+// The seq of the last command taken that names each unit, alone or in a group, and of the last
+// scene: a group's fallback must override neither.
+uint32_t g_touch[kMaxUnits];
+uint32_t g_scene_seq = 0;
 CopyFilter g_copies;
 uint8_t g_frame_lines = 0;
 uint32_t g_frame_window_at = 0;
@@ -321,9 +325,45 @@ void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
 
 // Every command goes through g_pending: the latest per light replaces one still waiting (a
 // slider drag sends dozens), and the queue cannot fill during an outage.
+void take(const Command &c) {
+  uint64_t named = 0;  // bit i: units[i]
+  if (c.kind == Command::Kind::All) {
+    named = g_net->members(-1);
+  } else if (c.kind == Command::Kind::Group) {
+    const int g = g_net->group_index(c.id);
+    if (g >= 0) named = g_net->members(g);
+  } else if (c.kind == Command::Kind::Light) {
+    const int i = g_net->unit_index(c.id);
+    if (i >= 0) named = uint64_t{1} << i;
+  }
+  const uint32_t seq = g_pending.push(c, [&](uint8_t id) {
+    const int i = g_net->unit_index(id);
+    return i >= 0 && (named >> i & 1);
+  });
+  if (c.kind == Command::Kind::Scene) g_scene_seq = seq;
+  for (uint8_t i = 0; i < g_net->nunits; i++) {
+    if (named >> i & 1) g_touch[i] = seq;
+  }
+}
+
+// What Home Assistant would have sent units[index] for a group command: a command per channel of a
+// multi-channel unit, at the group command's arrival time.
+void take_for_unit(uint8_t index, const Command &group) {
+  const FixtureType *t = g_net->type_of(g_net->units[index]);
+  if (!t) return;
+  Command c = group;
+  c.kind = Command::Kind::Light;
+  c.id = g_net->units[index].device_id;
+  const int channels = light_kind(*t) == LightKind::Channels ? count_controls(*t, ControlType::Dimmer) : 0;
+  for (int ch = channels ? 0 : -1; ch < channels; ch++) {
+    c.channel = static_cast<int8_t>(ch);
+    take(c);
+  }
+}
+
 void absorb_commands() {
   Command c;
-  while (xQueueReceive(g_cmd, &c, 0) == pdTRUE) g_pending.push(c);
+  while (xQueueReceive(g_cmd, &c, 0) == pdTRUE) take(c);
   const uint32_t dropped = g_pending.dropped();
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -713,12 +753,16 @@ bool send(const Action &a) {
   return true;
 }
 
-// "unit 3 channel 2", and "on at 128", "on" or "off".
-void command_text(const Command &c, char *unit, size_t unit_cap, char *state, size_t state_cap) {
-  if (c.channel >= 0) {
-    snprintf(unit, unit_cap, "unit %u channel %d", c.id, c.channel + 1);
+// "unit 3 channel 2", "group 3" or "All lights", and "on at 128", "on" or "off".
+void command_text(const Command &c, char *target, size_t target_cap, char *state, size_t state_cap) {
+  if (c.kind == Command::Kind::All) {
+    snprintf(target, target_cap, "All lights");
+  } else if (c.kind == Command::Kind::Group) {
+    snprintf(target, target_cap, "group %u", c.id);
+  } else if (c.channel >= 0) {
+    snprintf(target, target_cap, "unit %u channel %d", c.id, c.channel + 1);
   } else {
-    snprintf(unit, unit_cap, "unit %u", c.id);
+    snprintf(target, target_cap, "unit %u", c.id);
   }
   if (c.light.on && c.light.brightness >= 0) {
     snprintf(state, state_cap, "on at %d", c.light.brightness);
@@ -727,8 +771,115 @@ void command_text(const Command &c, char *unit, size_t unit_cap, char *state, si
   }
 }
 
+// For the page: no report showed these units the last command's state in time.
+void mark_unconfirmed(uint64_t units) {
+  if (!units) return;
+  std::lock_guard<std::mutex> hold(g_model);
+  for (uint8_t i = 0; i < g_net->nunits; i++) {
+    if (units >> i & 1) g_net->units[i].unconfirmed = true;
+  }
+}
+
+// "unit 5" or "units 5, 9", cut with "..." to fit.
+void unit_list(uint64_t units, char *out, size_t cap) {
+  size_t used = snprintf(out, cap, "unit%s", __builtin_popcountll(units) == 1 ? "" : "s");
+  const char *sep = " ";
+  for (uint8_t i = 0; i < g_net->nunits; i++) {
+    if (!(units >> i & 1)) continue;
+    if (used + 11 > cap) {  // room for this id, then ", ..." and the end
+      snprintf(out + used, cap - used, ", ...");
+      return;
+    }
+    used += snprintf(out + used, cap - used, "%s%u", sep, g_net->units[i].device_id);
+    sep = ", ";
+  }
+}
+
+// A group entry is over: its time ran out, the table needed its slot, or the session ended (ended).
+// Each member that never showed the state gets the command Home Assistant would have sent it, held
+// from the group command's arrival like any other; one a newer command or scene has named since is
+// left to that. One line says how it went: whether the group or all-units operation worked here.
+void group_done(const Sent &s, bool ended) {
+  mark_unconfirmed(s.expect);
+  const uint64_t resend = fallback_members(s.expect, s.cmd.seq, g_touch, g_scene_seq);
+  const uint64_t skipped = s.expect & ~resend;
+  for (uint8_t i = 0; i < g_net->nunits; i++) {
+    if (resend >> i & 1) take_for_unit(i, s.cmd);
+  }
+  char target[32], state[16], head[96], sent[112] = "", left[112] = "", list[80];
+  command_text(s.cmd, target, sizeof target, state, sizeof state);
+  const unsigned reached = s.tracked - static_cast<unsigned>(__builtin_popcountll(s.expect));
+  const uint32_t ms = millis() - s.sent_at;
+  if (ended) {
+    snprintf(head, sizeof head, "%s %s: %u of %u reached before the session ended", target, state, reached, s.tracked);
+  } else {
+    snprintf(head, sizeof head, "%s %s: %u of %u reached within %u.%u s", target, state, reached, s.tracked,
+             (unsigned)(ms / 1000), (unsigned)(ms % 1000 / 100));
+  }
+  if (resend) {
+    unit_list(resend, list, sizeof list);
+    snprintf(sent, sizeof sent, ended ? "; %s held for the next one" : "; sent to %s one by one", list);
+  }
+  if (skipped) {
+    unit_list(skipped, list, sizeof list);
+    snprintf(left, sizeof left, "; skipped %s (%s)", list, g_scene_seq > s.cmd.seq ? "a scene since" : "newer command");
+  }
+  logline("mesh", "%s%s%s", head, sent, left);
+}
+
+void group_expired_early(const Sent &s) { group_done(s, false); }
+
+// One operation for a group or every unit, checked against each member with a light as a unit
+// command is (confirm.h); group_done() sends their own command to those that do not show it.
+bool execute_group(const Command &c) {
+  const bool all = c.kind == Command::Kind::All;
+  const int group = all ? -1 : g_net->group_index(c.id);
+  if (!all && group < 0) {
+    logerror("mesh", "no group %u in this network", c.id);
+    return true;
+  }
+  const Action a = plan_group(all ? TargetKind::All : TargetKind::Group, c.id, c.light);
+  const Expect what = expect_of(a);
+  const uint64_t members = g_net->members(group);
+  uint64_t expect = 0, noop = 0, onoff = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_model);
+    for (uint8_t i = 0; i < g_net->nunits; i++) {
+      const Unit &u = g_net->units[i];
+      const FixtureType *t = g_net->type_of(u);
+      if (!(members >> i & 1) || !t || light_kind(*t) == LightKind::None) continue;
+      const Track how = track(u, *t, what, g_confirm.awaited(i));
+      const uint64_t bit = uint64_t{1} << i;
+      // casambi-bt-hass turns an on/off-only light off with SetState: "SetLevel doesn't seem to work".
+      if (what.kind == Expect::Kind::Off && light_kind(*t) == LightKind::OnOff) {
+        if (how == Track::Expect) onoff |= bit;
+      } else if (how == Track::Expect) {
+        expect |= bit;
+      } else if (how == Track::Noop) {
+        noop |= bit;
+      }
+    }
+  }
+  const uint32_t sent_at = millis();
+  if (!send(a)) return false;
+  g_confirm.on_sent(expect, noop, sent_at, what, c, group_expired_early);
+  const uint64_t own = fallback_members(onoff, c.seq, g_touch, g_scene_seq);
+  for (uint8_t i = 0; i < g_net->nunits; i++) {
+    if (own >> i & 1) take_for_unit(i, c);
+  }
+  char target[32], state[16], list[80], own_text[128] = "";
+  command_text(c, target, sizeof target, state, sizeof state);
+  if (own) {
+    unit_list(own, list, sizeof list);
+    snprintf(own_text, sizeof own_text, "; on/off-only %s sent off one by one", list);
+  }
+  logline("mesh", "%s %s%s", target, state, own_text);
+  return true;
+}
+
 // False only when the link failed under it; a command naming nothing known is logged and spent.
 bool execute(const Command &c) {
+  if (is_group(c)) return execute_group(c);
   Action a{};
   int index = -1;
   Track how = Track::None;
@@ -759,7 +910,8 @@ bool execute(const Command &c) {
   if (!send(a)) return false;
   if (how != Track::None) {
     const uint64_t bit = uint64_t{1} << index;
-    g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c);
+    g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c,
+                      group_expired_early);
   }
   if (a.state && index >= 0) {
     std::lock_guard<std::mutex> hold(g_model);
@@ -783,24 +935,23 @@ void expire_confirmations() {
   char text[200];
   size_t used = 0;
   bool cut = false;
-  if (g_confirm.count()) {
-    std::lock_guard<std::mutex> hold(g_model);
-    g_confirm.expire(millis(), [&](const Sent &s) {
-      for (uint8_t i = 0; i < g_net->nunits; i++) {
-        if (s.expect >> i & 1) g_net->units[i].unconfirmed = true;
-      }
-      if (!s.expect || cut) return;
-      char unit[32], state[16];
-      command_text(s.cmd, unit, sizeof unit, state, sizeof state);
-      const int n = snprintf(text + used, sizeof text - used, "%s%s (%s)", used ? ", " : "", unit, state);
-      if (n > 0 && used + n < sizeof text) {
-        used += n;
-      } else {
-        text[used] = '\0';
-        cut = true;
-      }
-    });
-  }
+  g_confirm.expire(millis(), [&](const Sent &s) {
+    if (is_group(s.cmd)) {
+      group_done(s, false);
+      return;
+    }
+    mark_unconfirmed(s.expect);
+    if (!s.expect || cut) return;
+    char unit[32], state[16];
+    command_text(s.cmd, unit, sizeof unit, state, sizeof state);
+    const int n = snprintf(text + used, sizeof text - used, "%s%s (%s)", used ? ", " : "", unit, state);
+    if (n > 0 && used + n < sizeof text) {
+      used += n;
+    } else {
+      text[used] = '\0';
+      cut = true;
+    }
+  });
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.confirm = g_confirm.counts();
@@ -1015,8 +1166,7 @@ void log_side_counters() {
 }
 
 bool all_reported() {
-  const uint8_t n = g_net->nunits;
-  const uint64_t all = n >= 64 ? ~uint64_t{0} : (uint64_t{1} << n) - 1;
+  const uint64_t all = g_net->members(-1);
   return (g_reported & all) == all;
 }
 
@@ -1303,9 +1453,9 @@ void task(void *) {
     if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) && settle(end) &&
         gate(end)) {
       end = serve();
-      g_confirm.clear();
       if (g_surveying) end_survey();
       ended(end);
+      g_confirm.end_session([](const Sent &s) { group_done(s, true); });
     }
     const uint32_t since_auth = millis() - g_back_at;
     const bool link_lost = g_link_lost;

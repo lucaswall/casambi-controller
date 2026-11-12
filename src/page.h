@@ -48,6 +48,7 @@ details[open] summary{margin-bottom:8px}
 </style></head><body><main>
 <h1>casambi-controller <span id="stale">connecting</span></h1>
 <div class="card"><h2>Mesh link <button id="reconnect">Reconnect</button></h2><div class="grid" id="link"></div></div>
+<div class="card"><h2>Groups</h2><div id="groups"></div></div>
 <div class="card"><h2>Lights</h2><p id="msg"></p><div id="lights"></div></div>
 <div class="card"><h2>Scenes</h2><div class="scenes" id="scenes"></div></div>
 <div class="card"><h2>Heard on the radio <button id="survey">Listen</button></h2><div class="grid" id="heard"></div></div>
@@ -73,27 +74,33 @@ async function post(url,done){
   m.textContent=sent?done:t;m.className=sent||r.ok&&!done?"":r.ok?"warn":"bad"}
  catch(e){m.textContent="the controller did not answer";m.className="bad"}
 }
-let lightKey="";const lightRows=new Map();
-function lightRow(l){
+// A light, a group or All lights: On and Off when it takes commands (url), a slider when it dims.
+function ctlRow(rows,key,label,url,dims){
  const row=el("div","row"),dot=el("span","dot"),name=el("div","name"),small=el("small"),rec={dot,small,range:null,until:0};
- const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):""),arg="id="+l.id+(l.channel>=0?"&ch="+l.channel:"");
  name.append(document.createTextNode(label+" "),small);row.append(dot,name);
- if(l.kind!=="none"){
+ if(url){
   const ctl=el("div","ctl"),on=el("button",null,"On"),off=el("button",null,"Off");
-  on.onclick=()=>post("/api/light?"+arg+"&state=on",label+": on");
-  off.onclick=()=>post("/api/light?"+arg+"&state=off",label+": off");
+  on.onclick=()=>post(url+"&state=on",label+": on");
+  off.onclick=()=>post(url+"&state=off",label+": off");
   ctl.append(on,off);row.append(ctl);
  }
- if(l.kind==="dimmer"||l.kind==="channels"){
+ if(dims){
   const range=rec.range=el("input"),hold=ms=>{rec.until=Date.now()+ms};
   range.type="range";range.min=1;range.max=255;
   range.onpointerdown=range.oninput=()=>hold(10000);
   range.onpointerup=range.onpointercancel=()=>hold(4000);
-  range.onchange=()=>{hold(4000);post("/api/light?"+arg+"&state=on&brightness="+range.value,label+": "+pct(range.value))};
+  range.onchange=()=>{hold(4000);post(url+"&state=on&brightness="+range.value,label+": "+pct(range.value))};
   row.append(range);
  }
- lightRows.set(l.id+":"+l.channel,rec);
+ rows.set(key,rec);
  return row;
+}
+const slide=(r,b)=>{if(r.range&&b!==undefined&&Date.now()>r.until)r.range.value=Math.max(1,b)};
+let lightKey="";const lightRows=new Map();
+function lightRow(l){
+ const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):"");
+ return ctlRow(lightRows,l.id+":"+l.channel,label,l.kind==="none"?null:"/api/light?id="+l.id+(l.channel>=0?"&ch="+l.channel:""),
+  l.kind==="dimmer"||l.kind==="channels");
 }
 function lights(list){
  const key=list.map(l=>l.id+":"+l.channel).join(",");
@@ -103,7 +110,20 @@ function lights(list){
   r.dot.className="dot"+(l.kind==="none"?"":!l.reported||!l.online?" gone":l.on?" on":"");
   r.small.textContent=(l.kind==="none"?"not a light":!l.reported?"no report yet":!l.online?"offline":(l.on?"on":"off")+(l.brightness!==undefined&&l.on?" "+pct(l.brightness):""))+(l.unconfirmed?" · no report of the last command":"")+" · "+l.model;
   r.small.className=l.unconfirmed?"warn":"";
-  if(r.range&&l.brightness!==undefined&&Date.now()>r.until)r.range.value=Math.max(1,l.brightness);
+  slide(r,l.brightness);
+ }
+}
+let groupKey="";const groupRows=new Map();
+function groups(list){
+ const key=list.map(g=>g.id+":"+g.dims+":"+g.name).join(",");
+ if(key!==groupKey){groupKey=key;groupRows.clear();
+  $("groups").replaceChildren(...list.map(g=>ctlRow(groupRows,String(g.id),g.name||"group "+g.id,"/api/group?id="+g.id,g.dims)))}
+ for(const g of list){
+  const r=groupRows.get(String(g.id));if(!r)continue;
+  r.dot.className="dot"+(!g.reported||!g.online?" gone":g.on?" on":"");
+  r.small.textContent=!g.lights?"no lights":!g.reported?"no report yet":!g.online?"offline":
+   g.on?g.lights_on+" of "+g.lights+" on"+(g.brightness!==undefined?" · "+pct(g.brightness):""):"off · "+g.lights+" lights";
+  slide(r,g.brightness);
  }
 }
 let sceneKey="";
@@ -161,10 +181,10 @@ async function status(){
    ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets,k.bad_packets?"warn":""],
    ["switch packets",k.switch_packets+" · frames "+k.switch_frames+" ("+k.switch_copies+" copies) · client frames "+k.client_frames],["network config packet",config(k.config)],
    ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
-  lights(s.lights);scenes(s.scenes);
+  groups(s.groups);lights(s.lights);scenes(s.scenes);
   $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
   heard(s.heard);
-  rows($("network"),[["name",n.name||"-"],["advertised id",n.id_is_address?"its address":"not its address: units matched on the advertised id"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
+  rows($("network"),[["name",n.name||"-"],["advertised id",n.id_is_address?"its address":"not its address: units matched on the advertised id"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["groups",n.groups+(n.groups_skipped?" · "+n.groups_skipped+" skipped (past 32, or an id outside 1-255 or taken)":""),n.groups_skipped?"warn":""],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
   rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)],["reset",d.reset,/PANIC|WATCHDOG|BROWNOUT/.test(d.reset)?"bad":""],
    ["heap",kb(d.heap)+" free · min "+kb(d.heap_min)+" · largest block "+kb(d.heap_max_block)],["stack free","loop "+d.stack_loop_free+" B · mesh "+d.stack_mesh_free+" B"],
    ["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm · channel "+d.wifi_channel+" · access point "+d.bssid:"down",d.wifi?"ok":"bad"],
@@ -178,7 +198,7 @@ function unitLine(u){
  const parts=[u.id+" "+u.name,u.model||"no fixture",u.controls||"-"];
  if(!u.reported)parts.push("no report");
  else parts.push(ago(u.report_age_s)+(u.online?" · online":" · offline"),"flags "+hx(u.flags)+" prio "+u.priority+" con "+hx(u.con)+" sid "+(u.sid===null?"-":u.sid)+" extra "+hx(u.extra),"state "+u.state);
- if(u.battery_raw!==null)parts.push("battery "+(u.battery===null?"no reading":u.battery+"%")+" (raw "+u.battery_raw+")");
+ if(u.battery_raw!==null)parts.push("battery "+(u.battery===null?"no reading":u.battery+"%")+" (raw "+u.battery_raw+", read "+ago(u.report_age_s)+")");
  if(u.overheat!==null)parts.push("overheat "+u.overheat);
  if(u.unconfirmed)parts.push("no report of the last command");
  return parts.join(" · ");

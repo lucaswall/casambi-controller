@@ -12,11 +12,12 @@
 namespace casambi {
 
 struct Command {
-  enum class Kind : uint8_t { Light, Scene } kind;
-  uint8_t id;      // unit or scene id
-  int8_t channel;  // -1 for the whole unit, and for scenes
+  enum class Kind : uint8_t { Light, Scene, Group, All } kind;
+  uint8_t id;      // unit, scene or group id; 0 for All
+  int8_t channel;  // -1 for the whole unit, and for everything but a light
   LightCommand light;
   uint32_t at_ms;  // when it arrived
+  uint32_t seq;    // the order the mesh task took it in, from push()
 };
 
 // Home Assistant sends an area or "all lights" call as one command per light, all at once.
@@ -25,21 +26,29 @@ constexpr uint32_t kPendingMaxAgeMs = 15000;
 
 class PendingCommands {
  public:
-  void push(const Command &c) {
-    if (c.kind == Command::Kind::Light) {
-      for (uint8_t i = 0; i < count_; i++) {
-        Command &held = slots_[i];
-        if (held.kind == c.kind && held.id == c.id && held.channel == c.channel) {
-          remove(i);
-          break;
-        }
+  // The latest command per light, group or All replaces one still waiting, and a group or All
+  // command also replaces its members' (member(unit id)): it would override them when it ran.
+  // Every scene is kept. Returns the command's seq.
+  template <class Member>
+  uint32_t push(Command c, Member &&member) {
+    using Kind = Command::Kind;
+    const bool covers = c.kind == Kind::Group || c.kind == Kind::All;
+    for (uint8_t i = 0; i < count_;) {
+      const Command &held = slots_[i];
+      const bool same = c.kind != Kind::Scene && held.kind == c.kind && held.id == c.id && held.channel == c.channel;
+      if (same || (covers && held.kind == Kind::Light && member(held.id))) {
+        remove(i);
+      } else {
+        i++;
       }
     }
     if (count_ == kPendingCommands) {
       remove(0);
       dropped_++;
     }
+    c.seq = ++seq_;
     slots_[count_++] = c;
+    return c.seq;
   }
 
   // The oldest fresh command, in arrival order; stale ones are discarded. One that was waiting when
@@ -84,6 +93,7 @@ class PendingCommands {
   Command slots_[kPendingCommands] = {};
   uint8_t count_ = 0;
   uint32_t dropped_ = 0;
+  uint32_t seq_ = 0;
 };
 
 }  // namespace casambi

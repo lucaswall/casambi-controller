@@ -1,6 +1,7 @@
 #pragma once
-// Whether the mesh carried out a light command, measured and never acted on: each one is checked
-// against the target's next report of the commanded state. Any report would prove nothing, since
+// Whether the mesh carried out a light command, measured, and acted on only for a group command,
+// whose members that miss it get their own: each one is checked against the target's next report
+// of the commanded state. Any report would prove nothing, since
 // idle state reports exist (akumap/esp32-casambi); the Homey implementation, on hardware, resolves
 // a command only on a notification whose state equals the one asked for.
 
@@ -34,7 +35,23 @@ struct Sent {
   uint32_t sent_at;
   Expect what;
   Command cmd;
+  uint8_t tracked;  // units expected or found already there when it was sent
 };
+
+inline bool is_group(const Command &c) { return c.kind == Command::Kind::Group || c.kind == Command::Kind::All; }
+
+// Of a group command's members that never showed the state (left), the ones to send their own
+// command: not one a newer command has named since (touch[i]: the seq of the last command taken
+// naming units[i], alone or in a group), and none once a newer scene was taken.
+inline uint64_t fallback_members(uint64_t left, uint32_t entry_seq, const uint32_t touch[kMaxUnits],
+                                 uint32_t scene_seq) {
+  if (scene_seq > entry_seq) return 0;
+  uint64_t out = 0;
+  for (uint8_t i = 0; i < kMaxUnits; i++) {
+    if ((left >> i & 1) && touch[i] <= entry_seq) out |= uint64_t{1} << i;
+  }
+  return out;
+}
 
 struct ConfirmCounts {
   uint32_t confirmed;      // commands whose units all reported the commanded state in time
@@ -49,8 +66,11 @@ struct ConfirmCounts {
 class Confirmations {
  public:
   // A newer command for a unit replaces what an older one awaited from it: the unit can go
-  // straight to the newer state, so the older one is neither confirmed nor missed.
-  void on_sent(uint64_t expect, uint64_t noop, uint32_t now, const Expect &what, const Command &cmd) {
+  // straight to the newer state, so the older one is neither confirmed nor missed. A full table
+  // drops its oldest single-unit entry; a group entry carries its members' fallback, so when all
+  // are group entries the oldest goes to expired() at once.
+  template <class Fn>
+  void on_sent(uint64_t expect, uint64_t noop, uint32_t now, const Expect &what, const Command &cmd, Fn &&expired) {
     const uint64_t units = expect | noop;
     if (!units) return;
     for (uint8_t i = 0; i < count_;) {
@@ -63,10 +83,16 @@ class Confirmations {
       }
     }
     if (count_ == kConfirmSlots) {
-      remove(0);
-      counts_.dropped++;
+      uint8_t i = 0;
+      while (i < count_ && is_group(slots_[i].cmd)) i++;
+      if (i == count_) {
+        retire(0, expired);
+      } else {
+        remove(i);
+        counts_.dropped++;
+      }
     }
-    slots_[count_++] = {expect, noop, now, what, cmd};
+    slots_[count_++] = {expect, noop, now, what, cmd, static_cast<uint8_t>(popcount(units))};
   }
 
   bool awaited(uint8_t index) const {
@@ -106,27 +132,45 @@ class Confirmations {
     return latency;
   }
 
-  // fn(const Sent &) sees each entry kConfirmMs old with what it still awaits, then it goes.
+  // fn(const Sent &) sees each entry kConfirmMs old with what it still awaits, once it is gone.
   template <class Fn>
   void expire(uint32_t now, Fn &&fn) {
     for (uint8_t i = 0; i < count_;) {
-      if (!elapsed(now, slots_[i].sent_at, kConfirmMs)) {
+      if (elapsed(now, slots_[i].sent_at, kConfirmMs)) {
+        retire(i, fn);
+      } else {
         i++;
-        continue;
       }
-      counts_.unconfirmed += popcount(slots_[i].expect);
-      counts_.noop_silent += popcount(slots_[i].noop);
-      fn(static_cast<const Sent &>(slots_[i]));
-      remove(i);
     }
   }
 
-  void clear() { count_ = 0; }
+  // The session ended: group entries go to fn now, so their members can be sent in the next one;
+  // the rest are dropped.
+  template <class Fn>
+  void end_session(Fn &&fn) {
+    for (uint8_t i = 0; i < count_;) {
+      if (is_group(slots_[i].cmd)) {
+        retire(i, fn);
+      } else {
+        remove(i);
+      }
+    }
+  }
+
   uint8_t count() const { return count_; }
   const ConfirmCounts &counts() const { return counts_; }
 
  private:
   static uint32_t popcount(uint64_t v) { return static_cast<uint32_t>(__builtin_popcountll(v)); }
+
+  template <class Fn>
+  void retire(uint8_t i, Fn &&fn) {
+    const Sent s = slots_[i];
+    counts_.unconfirmed += popcount(s.expect);
+    counts_.noop_silent += popcount(s.noop);
+    remove(i);
+    fn(s);
+  }
 
   void confirmed(uint32_t latency) {
     counts_.confirmed++;

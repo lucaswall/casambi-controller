@@ -150,6 +150,18 @@ void test_operations_match_the_library() {
   assert_hex("28010100040000000000", out, n);
 }
 
+// casambi-bt's _getTarget: a Group is id << 8 | 2, and None, every unit, is 0.
+void test_group_and_all_targets_match_the_library() {
+  TEST_ASSERT_EQUAL_HEX16(0x0302, (Target{TargetKind::Group, 3}.code()));
+  TEST_ASSERT_EQUAL_HEX16(0x0000, (Target{TargetKind::All, 0}.code()));
+  uint8_t out[32];
+  const uint8_t off[] = {0x00}, on[] = {0xff, 0x05};
+  size_t n = operation(1, OpCode::SetLevel, {TargetKind::Group, 3}, off, 1, out, sizeof out);
+  assert_hex("28010100010302000000", out, n);
+  n = operation(1, OpCode::SetLevel, {TargetKind::All, 0}, on, 2, out, sizeof out);
+  assert_hex("280201000100000000ff05", out, n);
+}
+
 void test_set_state_opcode_and_limits() {
   uint8_t out[80], payload[64] = {0x22, 0x03};
   const size_t n = operation(0x1234, OpCode::SetState, {TargetKind::Unit, 7}, payload, 2, out, sizeof out);
@@ -330,6 +342,7 @@ int main() {
   RUN_TEST(test_auth_answers);
   RUN_TEST(test_origin_wraps_below_any_unit_id);
   RUN_TEST(test_operations_match_the_library);
+  RUN_TEST(test_group_and_all_targets_match_the_library);
   RUN_TEST(test_set_state_opcode_and_limits);
   RUN_TEST(test_data_packet_framing);
   RUN_TEST(test_the_packet_counter_reads_back);

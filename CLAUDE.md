@@ -39,8 +39,8 @@ line); it cannot tell a real key from a fixture, so read your own diff.
 
 Unlike a motorised shutter, a light cannot hurt anyone, so testing on the real lights is part of
 the work. The agent may switch lights and recall scenes through any path — the MQTT set topics,
-`POST /api/light` and `/api/scene`, Home Assistant's `light.*` and `scene.*` services — to verify
-the command path end to end.
+`POST /api/light`, `/api/group` and `/api/scene`, Home Assistant's `light.*` and `scene.*`
+services — to verify the command path end to end.
 
 ---
 
@@ -50,7 +50,8 @@ the command path end to end.
    automation and dashboard on them. `test/test_topics/` pins them. New ones may be added.
 2. **The network document stays on the board.** Nothing serves it, logs it or publishes it: not
    the page, not `/api/status`, not MQTT, not the console. Only the network's name, revision, and
-   its unit list (with each unit's model and control layout) and scene list may be shown.
+   its unit list (with each unit's model and control layout), scene list and group list may be
+   shown.
 
 ## Hardware
 

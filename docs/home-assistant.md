@@ -9,13 +9,34 @@ to change: Home Assistant keys every entity, automation and dashboard on them.
 |---|---|---|
 | A light per unit | `casambi_<unit uuid, no dashes>` | one device per unit, named as in the Casambi app |
 | A light per channel of a multi-channel unit (CBU-PWM4 2xDIM) | `casambi_<uuid>_ch<n>`, n from 0 | the unit's device |
+| Battery (sensor, %, diagnostic) for a unit with a battery control (Xpress) | `casambi_<uuid>_battery` | the unit's device |
+| Overheat (problem, diagnostic) for a unit with an overheat control (CBU-TED) | `casambi_<uuid>_overheat` | the unit's device |
+| A light per Casambi group, named as the group | `casambi_group_<group id>` | Casambi Bridge |
+| All lights | `casambi_bridge_all` | Casambi Bridge |
 | A scene per Casambi scene | `casambi_scene_<scene id>` | Casambi Bridge |
 | Mesh link (connectivity) | `casambi_bridge_link` | Casambi Bridge |
-| Gateway signal, link drops, last reconnect, link up since, WiFi signal, last boot, network revision | `casambi_bridge_<key>` | Casambi Bridge |
+| Gateway signal, link drops, last reconnect, link up since, WiFi signal, last boot, network revision, serving unit | `casambi_bridge_<key>` | Casambi Bridge |
 
 Lights use the JSON schema. A unit with one dimmer has brightness; a relay is on/off; a unit with
-several dimmers gets one light per channel. Units without a light control (a battery switch, a
-sensor) get no entity. No light offers flash or transition: a Casambi unit can be told neither.
+several dimmers gets one light per channel. A unit with neither a light control nor a battery or
+overheat control (a sensor) gets no entity; a battery switch gets a device with its Battery sensor.
+No light offers flash or transition: units fade by the network's own fade settings, and no public
+source gives the Bluetooth encoding of a per-command fade.
+
+A group light, and All lights, is on when any member light is, at the mean level of the members
+that are on (a dimmer's level, a multi-channel unit's highest channel, 255 for an on/off light),
+and available when any member is: Home Assistant's own group-light rules. It dims when any
+member does.
+
+Battery reads the official app's conversion of the raw byte, unknown when the byte says no reading.
+Overheat is on when the unit's overheat field is not 0; the field's own value (1 or 2, whose meaning
+no public source gives) is its `overheat` attribute. The Xpress reports itself offline in every
+public record, so its Battery stays available while the board and the mesh are; Overheat follows
+its unit like a light. Both are sent only once the unit has reported since boot; until then the
+value from before the boot stands.
+
+Serving unit names the unit whose connection carries the session (from its handshake), unknown
+while the link is down: a far unit explains a weak link.
 
 Last boot and link up since are times, unknown until NTP has answered; link up since is also
 unknown while the link is down. Gateway signal is the live link's, unknown while it is down; the
@@ -32,13 +53,16 @@ page keeps the last advertisement heard from the network, with its age. The Casa
 | `casambi/bridge/state` | board → | the bridge sensors as one JSON document, retained |
 | `casambi/light/<id>/state` | board → | `{"state", "brightness", "color_mode", "online"}`, retained |
 | `casambi/light/<id>/set` | → board | `{"state": "ON"\|"OFF", "brightness": 0..255}` |
+| `casambi/unit/<unit id>/state` | board → | `{"battery": percent or null, "battery_raw", "overheat", "online"}`, the readings the unit has, retained |
+| `casambi/group/<group id>/state`, `casambi/all/state` | board → | as a light's state, retained |
+| `casambi/group/<group id>/set`, `casambi/all/set` | → board | as a light's set |
 | `casambi/scene/<id>/set` | → board | `ON` |
 | `homeassistant/status` | → board | `online` re-announces everything |
 
-`<id>` is the unit id, or `<unit id>c<channel>` for a channel (`3c1`). A light is available while
-the board and the unit are up and `casambi/bridge/mesh` says `online`; a scene, while the board is
-up and that topic says `online`. The Mesh link sensor follows `casambi/bridge/link` and shows
-every drop.
+`<id>` is the unit id, or `<unit id>c<channel>` for a channel (`3c1`). A light, a group light and
+Overheat are available while the board is up, `casambi/bridge/mesh` says `online` and the unit (for
+a group, any member) is online; a scene and Battery, while the board is up and that topic says
+`online`. The Mesh link sensor follows `casambi/bridge/link` and shows every drop.
 
 ## Behaviour
 
@@ -46,21 +70,32 @@ every drop.
   with brightness it sets that level; **off** is level 0, or the on/off control for a relay.
 - Commands go out one at a time, the latest per light replacing one still waiting. Up to 64
   wait, so an area or "all lights" call reaches every light.
+- A group light or All lights is one operation on the mesh (casambi-bt's group target, and its
+  target 0 for every unit), not a wave of one write per light. It replaces the commands still
+  waiting for its member lights, and the latest per group replaces one still waiting. Off also
+  sends an on/off-only member its own off, the way casambi_bt turns such a light off.
+- Each member light that is online and not already in the commanded state must report it within
+  2 s. One that does not gets the command Home Assistant would have sent it, one per channel for a
+  multi-channel unit, held like any command from the group command's arrival; one that has had a
+  newer command, or any member after a newer scene, is left alone. A session that ends first hands
+  them to the next one. The log says, per command, how many members reached the state in time and
+  which were sent one by one: whether the group or all-units operation works on a network.
 - A command that arrives while the mesh session is down is held for 15 s and sent when the
   session is back. Home Assistant sends nothing to an unavailable entity, so lights and scenes
   stay available for the first 15 s of a drop: a short drop loses no command.
 - A changed network (new units, renamed scenes) is picked up at the daily cloud check, or with
-  "Fetch from cloud" on the page, and takes a reboot. Just before it, the lights and scenes the new
-  revision no longer has (a removed unit, a unit reprofiled to another number of channels) are
-  removed from Home Assistant. If MQTT is down at that moment they stay: delete their retained
-  discovery topics.
+  "Fetch from cloud" on the page, and takes a reboot. Just before it, the entities the new revision
+  no longer has (a removed unit, a unit reprofiled to another number of channels, a removed group,
+  a reading a unit no longer has) are removed from Home Assistant. If MQTT is down
+  at that moment they stay: delete their retained discovery topics.
 
 ## First connection
 
 The first connection to a broker announces everything at once, retained: one discovery config per
-light, per channel and per scene, and eight for the Casambi Bridge, under
-`homeassistant/<light|scene|sensor|binary_sensor>/<unique id>/config`. Home Assistant creates the
-entities straight away, and the retained configs keep them, unavailable, after the board is gone.
+light, per channel, per battery or overheat reading, per group and per scene, All lights, and nine
+for the Casambi Bridge, under `homeassistant/<light|scene|sensor|binary_sensor>/<unique id>/config`.
+Home Assistant creates the entities straight away, and the retained configs keep them, unavailable,
+after the board is gone.
 
 - **A dry run** leaves `MQTT_HOST` empty: MQTT stays off and the page still drives every light.
 - **Beside another integration for the same lights** (casambi_bt on another host): a whole-unit

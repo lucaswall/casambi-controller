@@ -16,7 +16,11 @@ static const Expect kOff{Expect::Kind::Off, {}};
 
 static Command light(uint8_t id, bool on) { return Command{Command::Kind::Light, id, -1, {on, -1}, 0}; }
 
+static Command group(uint8_t id, uint32_t seq) { return Command{Command::Kind::Group, id, -1, {false, -1}, 0, seq}; }
+
 static uint64_t bit(uint8_t i) { return uint64_t{1} << i; }
+
+static void none(const Sent &) {}
 
 // A report whose unit now shows `shows`.
 static int32_t report(Confirmations &c, uint8_t index, uint32_t at, Expect::Kind shows) {
@@ -25,7 +29,7 @@ static int32_t report(Confirmations &c, uint8_t index, uint32_t at, Expect::Kind
 
 void test_a_matching_report_confirms_with_its_latency() {
   Confirmations c;
-  c.on_sent(bit(3), 0, 1000, kOn, light(4, true));
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
   TEST_ASSERT_EQUAL_INT32(120, report(c, 3, 1120, Expect::Kind::On));
   TEST_ASSERT_EQUAL_UINT8(0, c.count());
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().confirmed);
@@ -35,7 +39,7 @@ void test_a_matching_report_confirms_with_its_latency() {
 
 void test_a_report_stamped_before_the_send_is_ignored() {
   Confirmations c;
-  c.on_sent(bit(3), bit(5), 1000, kOn, light(4, true));
+  c.on_sent(bit(3), bit(5), 1000, kOn, light(4, true), none);
   TEST_ASSERT_EQUAL_INT32(-1, report(c, 3, 999, Expect::Kind::On));
   TEST_ASSERT_EQUAL_INT32(-1, report(c, 3, 1000, Expect::Kind::On));
   report(c, 5, 1000, Expect::Kind::On);
@@ -46,7 +50,7 @@ void test_a_report_stamped_before_the_send_is_ignored() {
 
 void test_a_report_of_another_state_leaves_the_entry() {
   Confirmations c;
-  c.on_sent(bit(3), 0, 1000, kOff, light(4, false));
+  c.on_sent(bit(3), 0, 1000, kOff, light(4, false), none);
   TEST_ASSERT_EQUAL_INT32(-1, report(c, 3, 1050, Expect::Kind::On));
   TEST_ASSERT_EQUAL_INT32(-1, report(c, 4, 1060, Expect::Kind::Off));  // another unit
   TEST_ASSERT_EQUAL_UINT8(1, c.count());
@@ -57,7 +61,7 @@ void test_a_report_of_another_state_leaves_the_entry() {
 
 void test_a_noop_clears_on_any_report() {
   Confirmations c;
-  c.on_sent(0, bit(7), 1000, kOn, light(8, true));
+  c.on_sent(0, bit(7), 1000, kOn, light(8, true), none);
   TEST_ASSERT_FALSE(c.awaited(7));
   TEST_ASSERT_EQUAL_INT32(-1, report(c, 7, 1040, Expect::Kind::Off));
   TEST_ASSERT_EQUAL_UINT8(0, c.count());
@@ -67,8 +71,8 @@ void test_a_noop_clears_on_any_report() {
 
 void test_expiry_hands_over_what_is_left() {
   Confirmations c;
-  c.on_sent(bit(3), 0, 1000, kOn, light(4, true));
-  c.on_sent(0, bit(5), 1100, kOn, light(6, true));
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
+  c.on_sent(0, bit(5), 1100, kOn, light(6, true), none);
   std::vector<Sent> gone;
   const auto keep = [&](const Sent &s) { gone.push_back(s); };
   c.expire(2999, keep);
@@ -89,19 +93,19 @@ void test_expiry_hands_over_what_is_left() {
 void test_ages_survive_the_clock_rollover() {
   Confirmations c;
   const uint32_t sent = 0xFFFFFF00u;
-  c.on_sent(bit(1), 0, sent, kOn, light(2, true));
+  c.on_sent(bit(1), 0, sent, kOn, light(2, true), none);
   int expired = 0;
   c.expire(sent + 1999, [&](const Sent &) { expired++; });
   TEST_ASSERT_EQUAL_INT(0, expired);
   TEST_ASSERT_EQUAL_INT32(0x180, report(c, 1, sent + 0x180, Expect::Kind::On));  // past zero
-  c.on_sent(bit(1), 0, sent, kOn, light(2, true));
+  c.on_sent(bit(1), 0, sent, kOn, light(2, true), none);
   c.expire(sent + 2000, [&](const Sent &) { expired++; });
   TEST_ASSERT_EQUAL_INT(1, expired);
 }
 
 void test_a_ninth_entry_drops_the_oldest() {
   Confirmations c;
-  for (uint8_t i = 0; i < 9; i++) c.on_sent(bit(i), 0, 1000 + i, kOn, light(static_cast<uint8_t>(i + 1), true));
+  for (uint8_t i = 0; i < 9; i++) c.on_sent(bit(i), 0, 1000 + i, kOn, light(static_cast<uint8_t>(i + 1), true), none);
   TEST_ASSERT_EQUAL_UINT8(kConfirmSlots, c.count());
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().dropped);
   TEST_ASSERT_FALSE(c.awaited(0));
@@ -110,8 +114,8 @@ void test_a_ninth_entry_drops_the_oldest() {
 
 void test_a_newer_command_replaces_the_older_expectation() {
   Confirmations c;
-  c.on_sent(bit(3), 0, 1000, kOn, light(4, true));
-  c.on_sent(bit(3), 0, 1030, kOff, light(4, false));
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
+  c.on_sent(bit(3), 0, 1030, kOff, light(4, false), none);
   TEST_ASSERT_EQUAL_UINT8(1, c.count());
   TEST_ASSERT_EQUAL_INT32(70, report(c, 3, 1100, Expect::Kind::Off));
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().confirmed);
@@ -121,15 +125,58 @@ void test_a_newer_command_replaces_the_older_expectation() {
   TEST_ASSERT_EQUAL_UINT32(0, c.counts().unconfirmed);
 }
 
-void test_clear_empties_the_table() {
+// A group entry carries the fallback for its members: never pushed out unseen.
+void test_a_full_table_drops_a_single_unit_entry_before_any_group() {
   Confirmations c;
-  c.on_sent(bit(3), 0, 1000, kOn, light(4, true));
-  c.on_sent(0, bit(5), 1000, kOn, light(6, true));
-  c.clear();
+  c.on_sent(bit(0), 0, 1000, kOff, group(1, 1), none);
+  for (uint8_t i = 1; i < kConfirmSlots; i++) c.on_sent(bit(i), 0, 1000 + i, kOn, light(i, true), none);
+  c.on_sent(bit(9), 0, 1100, kOn, light(9, true), none);
+  TEST_ASSERT_EQUAL_UINT8(kConfirmSlots, c.count());
+  TEST_ASSERT_EQUAL_UINT32(1, c.counts().dropped);
+  TEST_ASSERT_TRUE(c.awaited(0));
+  TEST_ASSERT_FALSE(c.awaited(1));
+  TEST_ASSERT_TRUE(c.awaited(9));
+}
+
+void test_a_table_of_groups_expires_its_oldest_at_once() {
+  Confirmations c;
+  for (uint8_t i = 0; i < kConfirmSlots; i++) c.on_sent(bit(i), 0, 1000 + i, kOff, group(i + 1, i + 1), none);
+  std::vector<Sent> early;
+  c.on_sent(bit(9), 0, 1100, kOn, light(9, true), [&](const Sent &s) { early.push_back(s); });
+  TEST_ASSERT_EQUAL_UINT(1, early.size());
+  TEST_ASSERT_EQUAL_UINT8(1, early[0].cmd.id);
+  TEST_ASSERT_EQUAL_HEX64(bit(0), early[0].expect);
+  TEST_ASSERT_EQUAL_UINT8(kConfirmSlots, c.count());
+  TEST_ASSERT_EQUAL_UINT32(0, c.counts().dropped);
+  TEST_ASSERT_EQUAL_UINT32(1, c.counts().unconfirmed);
+}
+
+void test_a_session_end_hands_over_group_entries_only() {
+  Confirmations c;
+  c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
+  c.on_sent(bit(5), bit(6), 1000, kOff, group(2, 9), none);
+  std::vector<Sent> gone;
+  c.end_session([&](const Sent &s) { gone.push_back(s); });
   TEST_ASSERT_EQUAL_UINT8(0, c.count());
+  TEST_ASSERT_EQUAL_UINT(1, gone.size());
+  TEST_ASSERT_EQUAL(Command::Kind::Group, gone[0].cmd.kind);
+  TEST_ASSERT_EQUAL_HEX64(bit(5), gone[0].expect);
+  TEST_ASSERT_EQUAL_UINT8(2, gone[0].tracked);
   int expired = 0;
   c.expire(9000, [&](const Sent &) { expired++; });
   TEST_ASSERT_EQUAL_INT(0, expired);
+}
+
+// touch[i]: the seq of the last command taken that names units[i], alone or in a group.
+void test_the_fallback_leaves_members_to_newer_commands_and_scenes() {
+  uint32_t touch[kMaxUnits] = {};
+  touch[0] = 5;
+  touch[1] = 7;  // a newer command for unit index 1
+  touch[2] = 5;
+  const uint64_t left = bit(0) | bit(1) | bit(2);
+  TEST_ASSERT_EQUAL_HEX64(bit(0) | bit(2), fallback_members(left, 5, touch, 3));
+  TEST_ASSERT_EQUAL_HEX64(0, fallback_members(left, 5, touch, 6));  // a scene taken since
+  TEST_ASSERT_EQUAL_HEX64(bit(2), fallback_members(bit(2), 5, touch, 5));
 }
 
 static FixtureType dimmer() {
@@ -175,7 +222,10 @@ int main() {
   RUN_TEST(test_ages_survive_the_clock_rollover);
   RUN_TEST(test_a_ninth_entry_drops_the_oldest);
   RUN_TEST(test_a_newer_command_replaces_the_older_expectation);
-  RUN_TEST(test_clear_empties_the_table);
+  RUN_TEST(test_a_full_table_drops_a_single_unit_entry_before_any_group);
+  RUN_TEST(test_a_table_of_groups_expires_its_oldest_at_once);
+  RUN_TEST(test_a_session_end_hands_over_group_entries_only);
+  RUN_TEST(test_the_fallback_leaves_members_to_newer_commands_and_scenes);
   RUN_TEST(test_what_is_tracked_and_how);
   return UNITY_END();
 }

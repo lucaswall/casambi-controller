@@ -19,6 +19,47 @@ void test_fixed_topics() {
   TEST_ASSERT_EQUAL_STRING("casambi/scene/+/set", kSceneSetFilter);
   TEST_ASSERT_EQUAL_STRING("homeassistant/status", kHaStatus);
   TEST_ASSERT_EQUAL_STRING("casambi_bridge", kBridgeId);
+  TEST_ASSERT_EQUAL_STRING("casambi/group/+/set", kGroupSetFilter);
+  TEST_ASSERT_EQUAL_STRING("casambi/all/set", kAllSet);
+}
+
+void test_unit_and_group_topics() {
+  char t[48];
+  unit_topic(33, "state", t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("casambi/unit/33/state", t);
+  group_topic(3, "set", t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("casambi/group/3/set", t);
+  group_topic(3, "state", t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("casambi/group/3/state", t);
+  group_topic(-1, "set", t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("casambi/all/set", t);
+  group_topic(-1, "state", t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("casambi/all/state", t);
+}
+
+void test_unit_sensor_group_and_bridge_ids() {
+  char uid[64];
+  unit_sensor_uid("01234567-89AB-cdef-0123-456789abcdef", "battery", uid, sizeof uid);
+  TEST_ASSERT_EQUAL_STRING("casambi_0123456789abcdef0123456789abcdef_battery", uid);
+  unit_sensor_uid("01234567-89ab-cdef-0123-456789abcdef", "overheat", uid, sizeof uid);
+  TEST_ASSERT_EQUAL_STRING("casambi_0123456789abcdef0123456789abcdef_overheat", uid);
+  group_uid(3, uid, sizeof uid);
+  TEST_ASSERT_EQUAL_STRING("casambi_group_3", uid);
+  group_uid(-1, uid, sizeof uid);
+  TEST_ASSERT_EQUAL_STRING("casambi_bridge_all", uid);
+  bridge_uid("gateway_unit", uid, sizeof uid);
+  TEST_ASSERT_EQUAL_STRING("casambi_bridge_gateway_unit", uid);
+}
+
+void test_parsing_group_command_topics() {
+  int group = 0;
+  TEST_ASSERT_TRUE(parse_group_set("casambi/group/3/set", group));
+  TEST_ASSERT_EQUAL_INT(3, group);
+  TEST_ASSERT_TRUE(parse_group_set("casambi/all/set", group));
+  TEST_ASSERT_EQUAL_INT(-1, group);
+  const char *bad[] = {"casambi/group//set", "casambi/group/256/set", "casambi/group/03/set", "casambi/group/3/state",
+                       "casambi/all/state", "casambi/light/3/set", "casambi/all/set/x", "casambi/group/all/set"};
+  for (const char *t : bad) TEST_ASSERT_FALSE_MESSAGE(parse_group_set(t, group), t);
 }
 
 void test_light_topics() {
@@ -74,8 +115,11 @@ int main() {
   UNITY_BEGIN();
   RUN_TEST(test_fixed_topics);
   RUN_TEST(test_light_topics);
+  RUN_TEST(test_unit_and_group_topics);
   RUN_TEST(test_unique_ids);
+  RUN_TEST(test_unit_sensor_group_and_bridge_ids);
   RUN_TEST(test_parsing_command_topics);
+  RUN_TEST(test_parsing_group_command_topics);
   RUN_TEST(test_malformed_command_topics);
   return UNITY_END();
 }

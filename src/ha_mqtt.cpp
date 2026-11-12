@@ -27,7 +27,8 @@ constexpr uint32_t kRetryMinMs = 5000;
 constexpr uint32_t kRetryMaxMs = 60000;
 constexpr uint16_t kSocketTimeoutS = 2;
 constexpr uint16_t kKeepaliveS = 30;
-// The largest document is a light's discovery config, about 900 bytes with a long unit name.
+// The largest document is an overheat sensor's discovery config: about 930 bytes with the longest
+// unit name and model, every byte escaped.
 constexpr uint16_t kBufferBytes = 1536;
 constexpr uint32_t kBridgeStateMs = 60000;
 
@@ -73,46 +74,83 @@ bool publish(const char *topic, const char *payload, bool retained) {
   return true;
 }
 
+// Its lights' states and its own readings.
 void publish_unit(uint8_t index) {
   const FixtureType *t = g_network->type_of(g_network->units[index]);
-  if (!t || light_kind(*t) == LightKind::None) return;
+  if (!t) return;
   const int channels = light_kind(*t) == LightKind::Channels ? count_controls(*t, ControlType::Dimmer) : 0;
-  for (int ch = channels ? 0 : -1; ch < channels; ch++) {
+  for (int ch = channels ? 0 : -1; light_kind(*t) != LightKind::None && ch < channels; ch++) {
     char topic[48], payload[160];
     size_t n = 0;
     {
       mesh::ModelLock hold;
       const Unit &u = g_network->units[index];
-      if (!u.reported) return;
+      if (!u.reported) break;
       topics::light_topic(u.device_id, ch, "state", topic, sizeof topic);
       n = ha::light_state(u, *t, ch, payload, sizeof payload);
     }
     if (n) publish(topic, payload, true);
   }
+  char topic[48], payload[96];
+  size_t n = 0;
+  {
+    mesh::ModelLock hold;
+    const Unit &u = g_network->units[index];
+    topics::unit_topic(u.device_id, "state", topic, sizeof topic);
+    n = ha::unit_state(u, *t, payload, sizeof payload);
+  }
+  if (n) publish(topic, payload, true);
+}
+
+// group: an index into the network's groups, or -1 for All lights.
+void publish_group(int group) {
+  char topic[40], payload[96];
+  size_t n = 0;
+  {
+    mesh::ModelLock hold;
+    n = ha::group_state(*g_network, group, payload, sizeof payload);
+  }
+  topics::group_topic(group >= 0 ? g_network->groups[group].id : -1, "state", topic, sizeof topic);
+  if (n) publish(topic, payload, true);
+}
+
+// The groups with a member among `changed` (bit i: units[i]), and All lights.
+void publish_groups(uint64_t changed) {
+  if (!changed) return;
+  for (uint8_t g = 0; g < g_network->ngroups && g_client.connected(); g++) {
+    if (g_network->groups[g].members & changed) publish_group(g);
+  }
+  publish_group(-1);
+}
+
+// The serving unit by its name in the network, or its id when the network has none for it.
+const char *serving_unit(int32_t unit, char *out, size_t cap) {
+  const int i = unit >= 0 && unit <= 255 ? g_network->unit_index(static_cast<uint8_t>(unit)) : -1;
+  if (i >= 0 && g_network->units[i].name[0]) return g_network->units[i].name;
+  snprintf(out, cap, "unit %ld", static_cast<long>(unit));
+  return out;
 }
 
 void publish_bridge_state() {
   const mesh::Stats s = mesh::stats();
-  JsonDocument doc;
-  // The live link only: an advertisement's figure can be hours old, and Home Assistant would record
-  // it as current. The page shows that one with its age.
-  if (s.link_rssi) {
-    doc["gateway_rssi"] = s.link_rssi;
-  } else {
-    doc["gateway_rssi"] = nullptr;
-  }
-  doc["drops"] = s.drops;
-  doc["last_reconnect"] = s.last_reconnect_ms / 1000.0;
+  const bool ready = mesh::ready();
   const bool clock = net::clock_trusted();
   const int64_t now = time(nullptr);
-  const int64_t since = g_link_since.update(mesh::ready(), clock, s.sessions, s.session_ms, now);
-  ha::set_time(doc, "link_since", since != 0, since);
-  doc["wifi_rssi"] = net::rssi();
-  ha::set_time(doc, "uptime", clock, now - esp_timer_get_time() / 1000000);
-  doc["revision"] = g_network->revision;
-  char payload[256];
-  serializeJson(doc, payload, sizeof payload);
-  publish(topics::kBridgeState, payload, true);
+  char unit[24];
+  const ha::BridgeState b{s.link_rssi,
+                          s.drops,
+                          s.last_reconnect_ms,
+                          g_link_since.update(ready, clock, s.sessions, s.session_ms, now),
+                          net::rssi(),
+                          clock ? now - esp_timer_get_time() / 1000000 : 0,
+                          g_network->revision,
+                          ready && s.gateway_unit >= 0 ? serving_unit(s.gateway_unit, unit, sizeof unit) : nullptr};
+  char payload[ha::kBridgeStateBytes];
+  if (ha::bridge_state(b, payload, sizeof payload)) {
+    publish(topics::kBridgeState, payload, true);
+  } else {
+    logerror("mqtt", "the bridge state did not fit in %u bytes: not sent", (unsigned)sizeof payload);
+  }
   g_last_bridge = millis();
   g_last_drops = s.drops;
 }
@@ -133,6 +171,19 @@ void publish_discovery() {
     topics::discovery_topic("scene", uid, topic, sizeof topic);
     if (ha::scene_config(g_network->scenes[i], g_bridge, payload, sizeof payload)) publish(topic, payload, true);
   }
+  const auto send = [&](const char *component) {
+    topics::discovery_topic(component, uid, topic, sizeof topic);
+    publish(topic, payload, true);
+  };
+  for (int g = -1; g < g_network->ngroups && g_client.connected(); g++) {
+    topics::group_uid(g >= 0 ? g_network->groups[g].id : -1, uid, sizeof uid);
+    size_t n;
+    {
+      mesh::ModelLock hold;
+      n = ha::group_config(*g_network, g, g_bridge, payload, sizeof payload);
+    }
+    if (n) send("light");
+  }
   ha::each_light(*g_network, [&](uint8_t i, int ch) {
     if (!g_client.connected()) return;
     size_t n;
@@ -142,9 +193,23 @@ void publish_discovery() {
       topics::unit_uid(u.uuid, ch, uid, sizeof uid);
       n = ha::light_config(u, *g_network->type_of(u), ch, g_bridge, payload, sizeof payload);
     }
-    topics::discovery_topic("light", uid, topic, sizeof topic);
     if (n) {
-      publish(topic, payload, true);
+      send("light");
+    } else {
+      logerror("mqtt", "discovery for %s did not fit", uid);
+    }
+  });
+  ha::each_reading(*g_network, [&](uint8_t i, ControlType which) {
+    if (!g_client.connected()) return;
+    size_t n;
+    {
+      mesh::ModelLock hold;
+      const Unit &u = g_network->units[i];
+      ha::reading_uid(u.uuid, which, uid, sizeof uid);
+      n = ha::reading_config(u, *g_network->type_of(u), which, g_bridge, payload, sizeof payload);
+    }
+    if (n) {
+      send(ha::reading_component(which));
     } else {
       logerror("mqtt", "discovery for %s did not fit", uid);
     }
@@ -174,6 +239,7 @@ void announce() {
   publish(topics::kAvailability, "online", true);
   publish_discovery();
   for (uint8_t i = 0; i < g_network->nunits && g_client.connected(); i++) publish_unit(i);
+  publish_groups(g_network->members(-1));
   publish_bridge_state();
 }
 
@@ -185,21 +251,24 @@ void on_message(char *topic, uint8_t *payload, unsigned int len) {
   Command c{};
   c.at_ms = millis();
   uint8_t id = 0;
-  int channel = -1;
+  int channel = -1, group = 0;
   if (topics::parse_light_set(topic, id, channel)) {
-    if (!ha::parse_light_command(reinterpret_cast<const char *>(payload), len, c.light)) {
-      logerror("mqtt", "unreadable command on %s", topic);
-      return;
-    }
     c.kind = Command::Kind::Light;
-    c.channel = static_cast<int8_t>(channel);
+  } else if (topics::parse_group_set(topic, group)) {
+    c.kind = group < 0 ? Command::Kind::All : Command::Kind::Group;
+    id = group < 0 ? 0 : static_cast<uint8_t>(group);
   } else if (topics::parse_scene_set(topic, id)) {
     c.kind = Command::Kind::Scene;
-    c.channel = -1;
   } else {
     return;
   }
+  if (c.kind != Command::Kind::Scene &&
+      !ha::parse_light_command(reinterpret_cast<const char *>(payload), len, c.light)) {
+    logerror("mqtt", "unreadable command on %s", topic);
+    return;
+  }
   c.id = id;
+  c.channel = static_cast<int8_t>(channel);
   if (!mesh::submit(c)) logerror("mqtt", "command on %s dropped", topic);
 }
 
@@ -222,6 +291,8 @@ bool connect() {
   logline("mqtt", "connected to %s:%u%s", g_host, g_port, g_connections > 1 ? " (reconnect)" : "");
   g_client.subscribe(topics::kLightSetFilter);
   g_client.subscribe(topics::kSceneSetFilter);
+  g_client.subscribe(topics::kGroupSetFilter);
+  g_client.subscribe(topics::kAllSet);
   g_client.subscribe(topics::kHaStatus);
   announce();
   if (!g_client.connected()) {  // a write that failed while announcing closed it
@@ -278,9 +349,9 @@ void loop() {
     announce();
   }
   if (publish_link()) publish_bridge_state();
-  for (uint64_t changed = mesh::take_changed(); changed; changed &= changed - 1) {
-    publish_unit(static_cast<uint8_t>(__builtin_ctzll(changed)));
-  }
+  const uint64_t changed = mesh::take_changed();
+  for (uint64_t left = changed; left; left &= left - 1) publish_unit(static_cast<uint8_t>(__builtin_ctzll(left)));
+  publish_groups(changed);
   if (elapsed(millis(), g_last_bridge, kBridgeStateMs) || mesh::stats().drops != g_last_drops) publish_bridge_state();
 }
 
@@ -288,29 +359,19 @@ void announce_again() { g_announce = true; }
 
 void retract(const Network &fresh) {
   if (g_host[0] == '\0') return;  // MQTT is off: no broker to retract from, nothing to report
-  char topic[128], uid[64];
+  char topic[128];
   unsigned gone = 0;
-  ha::each_gone(
-      *g_network, fresh,
-      [&](const Unit &u, int ch) {
-        gone++;
-        topics::unit_uid(u.uuid, ch, uid, sizeof uid);
-        topics::discovery_topic("light", uid, topic, sizeof topic);
-        publish(topic, "", true);
-        topics::light_topic(u.device_id, ch, "state", topic, sizeof topic);
-        publish(topic, "", true);
-      },
-      [&](uint8_t id) {
-        gone++;
-        topics::scene_uid(id, uid, sizeof uid);
-        topics::discovery_topic("scene", uid, topic, sizeof topic);
-        publish(topic, "", true);
-      });
+  ha::each_gone(*g_network, fresh, [&](const char *component, const char *uid, const char *state) {
+    gone++;
+    topics::discovery_topic(component, uid, topic, sizeof topic);
+    publish(topic, "", true);
+    if (state) publish(state, "", true);
+  });
   if (!gone) return;
   if (g_client.connected()) {
-    logline("mqtt", "%u lights and scenes left the network: removed from Home Assistant", gone);
+    logline("mqtt", "%u entities left the network: removed from Home Assistant", gone);
   } else {
-    logerror("mqtt", "%u lights and scenes left the network; MQTT is down, so they stay in Home Assistant", gone);
+    logerror("mqtt", "%u entities left the network; MQTT is down, so they stay in Home Assistant", gone);
   }
 }
 

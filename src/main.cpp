@@ -43,7 +43,7 @@ static constexpr uint32_t kMeshStuckMs = 120000;
 // An OTA image is on probation this long: time for the first scan, connection and handshake.
 static constexpr uint32_t kProbationMs = 60000;
 
-// The model, shared with the mesh task. Static: ~11 KB, and it lives as long as the program.
+// The model, shared with the mesh task. Static: ~15 KB, and it lives as long as the program.
 static Network network;
 static bool network_loaded = false;
 static uint8_t address[6];
@@ -88,8 +88,12 @@ static bool use_network(const JsonDocument &doc) {
     logerror("network", "network unusable: %s", bad);
     return false;
   }
-  logline("network", "\"%s\" revision %u: %u units, %u fixture types, %u scenes", network.name,
-          (unsigned)network.revision, network.nunits, network.ntypes, network.nscenes);
+  logline("network", "\"%s\" revision %u: %u units, %u fixture types, %u scenes, %u groups", network.name,
+          (unsigned)network.revision, network.nunits, network.ntypes, network.nscenes, network.ngroups);
+  if (network.groups_skipped) {
+    logerror("network", "%u groups skipped: past %u, or an id outside 1-255 or taken", network.groups_skipped,
+             kMaxGroups);
+  }
   if (network.protocol > kMaxTestedProtocol) {
     logerror("network", "protocol %u is newer than any tested (%u)", network.protocol, kMaxTestedProtocol);
   }
