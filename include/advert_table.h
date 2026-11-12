@@ -25,6 +25,7 @@ struct AdvSlot {
   bool connectable;
   bool used;
   uint32_t seen;  // millis()
+  uint16_t scan_responses;  // answers to this board's scan requests in the last active survey
 };
 
 // The slot an advertiser's report goes in: its own, else a free one, cleared. A full table gives

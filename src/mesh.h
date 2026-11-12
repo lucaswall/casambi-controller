@@ -77,6 +77,11 @@ struct Stats {
   uint32_t param_requests;
   ParamRequest last_request;
   bool surveying;              // a survey scan is running inside the session
+  // The last survey asked every advertiser for its scan response. An answer proves the advertiser
+  // heard this board: a unit that answers none can hear it no better than a connection request.
+  bool active_survey;
+  uint32_t scan_responses_units;  // answers from this network's advertisers
+  uint32_t scan_responses_other;  // from every other device
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
   char last_failure[192];  // the longest, a drop with its reason, target and key-exchange form, is 158
@@ -95,6 +100,7 @@ struct Advertiser {
   bool distrusted;
   uint32_t cooling_ms;  // left of its cool-down, 0 none
   uint32_t age_ms;
+  uint16_t scan_responses;  // in the last survey, when it was active
 };
 
 constexpr uint8_t kMaxAdvertisers = 32;  // a house's worth of units and the network
@@ -109,7 +115,8 @@ bool submit(Command c, uint32_t *ticket = nullptr);
 bool command(uint32_t ticket, JournalEntry &out);
 uint8_t commands(JournalEntry *out, uint8_t cap);  // the newest cap, oldest first
 void reconnect();               // drop the session and start over
-void survey();                  // listen for every advertiser: in a session, or on the next attempt
+void survey(bool active = false);  // listen for every advertiser: in a session, or on the next attempt
+                                   // active: send each a scan request and count the answers
 // The next attempt dials this unit's own address (-1: the network address), once. False when it
 // is not heard as one.
 bool connect_via(int16_t unit);

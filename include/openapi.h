@@ -90,7 +90,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
   "/api/status": {
    "get": {
     "summary": "Live state: the link (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), what the radio hears, the network, every light, group and scene, and the device",
-    "description": "Top-level objects: link, heard[], network, lights[], groups[], scenes[], device. Numbers that do not exist yet are null, not 0. link.phase is one of idle, scanning, connecting, handshake, reading the state burst, ready, waiting to retry, paused; commands go out only in ready (link.ready).",
+    "description": "Top-level objects: link, heard[], network, lights[], groups[], scenes[], device. Numbers that do not exist yet are null, not 0: heard[].scan_responses and link.scan_responses_* are null unless the last survey was active (link.active_survey). link.phase is one of idle, scanning, connecting, handshake, reading the state burst, ready, waiting to retry, paused; commands go out only in ready (link.ready).",
     "responses": {
      "200": {
       "description": "Status",
@@ -558,6 +558,18 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
   "/api/survey": {
    "post": {
     "summary": "Listen for every advertiser for a few seconds, beside the session or on the next attempt; read the result in /api/status heard[]",
+    "parameters": [
+     {
+      "name": "active",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [0, 1]
+      },
+      "description": "1: send every advertiser a scan request and count the answers (heard[].scan_responses, link.scan_responses_units and scan_responses_other). An answer proves the advertiser heard this board; no light changes"
+     }
+    ],
     "responses": {
      "202": {
       "description": "Listening",
@@ -568,6 +580,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
      },
      "403": {
       "$ref": "#/components/responses/CrossOrigin"

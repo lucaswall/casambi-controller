@@ -93,6 +93,7 @@ std::atomic<uint32_t> g_heartbeat{0};
 std::atomic<uint32_t> g_loop_beat{0};
 std::atomic<bool> g_reconnect{false};
 std::atomic<bool> g_survey{false};
+std::atomic<bool> g_survey_active{false};
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
 std::atomic<int> g_disconnect_reason{0};
@@ -149,6 +150,7 @@ uint32_t g_logged_overflow = 0;
 uint32_t g_logged_dropped = 0;
 bool g_scanned = false;
 bool g_surveying = false;
+bool g_survey_asks = false;  // the survey running sends scan requests
 uint32_t g_valid_at = 0;  // the last packet that passed its MAC, as received
 // Once per session each.
 bool g_logged_mac = false;
@@ -324,6 +326,27 @@ class ClientCallbacks : public NimBLEClientCallbacks {
 ScanCallbacks g_scan_callbacks;
 ClientCallbacks g_client_callbacks;
 
+#if CONFIG_BT_NIMBLE_EXT_ADV
+#error "on_gap reads legacy discovery reports"
+#endif
+
+// NimBLEScan does not say which reports answered a scan request; the host's listeners see every
+// report after its callback, so the advertiser's slot is already filled in.
+ble_gap_event_listener g_gap_listener;
+
+int on_gap(ble_gap_event *event, void *) {
+  if (event->type != BLE_GAP_EVENT_DISC || event->disc.event_type != BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) return 0;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  for (AdvSlot &a : g_adv) {
+    if (!a.used || memcmp(a.addr, event->disc.addr.val, 6) != 0) continue;
+    if (a.scan_responses < 0xFFFF) a.scan_responses++;
+    g_stats.scan_responses_units++;
+    return 0;
+  }
+  g_stats.scan_responses_other++;
+  return 0;
+}
+
 void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
   Rx rx;
   rx.at = millis();
@@ -469,13 +492,48 @@ void hang_up() {
 }
 
 // stop() from this task can land while onResult runs on the host task, holding a device that
-// clearResults() deletes; the wait lets that callback finish.
+// clearResults() deletes; the wait lets that callback finish. With no results kept, stop() would
+// clear them itself, at once: they are kept across it.
 void release_scan() {
   NimBLEScan *s = NimBLEDevice::getScan();
+  s->setMaxResults(0xFF);
   if (s->isScanning()) s->stop();
   beat();
   vTaskDelay(pdMS_TO_TICKS(100));
   s->clearResults();
+  s->setMaxResults(0);
+  s->setActiveScan(false);
+}
+
+// A survey that asks for scan responses starts its count from zero.
+void ask_for_answers(NimBLEScan *s, bool active) {
+  g_survey_asks = active;
+  s->setActiveScan(active);
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_stats.active_survey = active;
+  if (!active) return;
+  g_stats.scan_responses_units = 0;
+  g_stats.scan_responses_other = 0;
+  for (AdvSlot &a : g_adv) a.scan_responses = 0;
+}
+
+void log_answers() {
+  if (!g_survey_asks) return;
+  g_survey_asks = false;
+  uint8_t heard = 0, answered = 0;
+  uint32_t units, other;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    for (const AdvSlot &a : g_adv) {
+      if (!a.used) continue;
+      heard++;
+      if (a.scan_responses) answered++;
+    }
+    units = g_stats.scan_responses_units;
+    other = g_stats.scan_responses_other;
+  }
+  logline("mesh", "scan requests: %u of %u network advertisers answered (%u answers); other devices %u answers",
+          answered, heard, (unsigned)units, (unsigned)other);
 }
 
 // The callback that learns it runs on the host task, under the lock: logged from here.
@@ -496,13 +554,21 @@ void note_network_id() {
 
 // full: listen for the whole scan, so the page lists every advertiser. Otherwise until something
 // can be dialled, after a supervision timeout until the last lasting target is heard again.
-bool scan(bool full) {
+// active: a full scan that asks every advertiser for its scan response.
+bool scan(bool full, bool active) {
   set_phase(Phase::Scanning);
   NimBLEScan *s = NimBLEDevice::getScan();
   s->setInterval(kScanIntervalMs);
   s->setWindow(kScanWindowMs);
-  if (!s->start(kScanMs, false, true)) return fail("the scan would not start");
-  if (full) logline("mesh", "listening for every advertiser for %us", (unsigned)(kScanMs / 1000));
+  if (full) ask_for_answers(s, active);
+  if (!s->start(kScanMs, false, true)) {
+    release_scan();
+    return fail("the scan would not start");
+  }
+  if (full) {
+    logline("mesh", "listening for every advertiser for %us%s", (unsigned)(kScanMs / 1000),
+            active ? ", asking each for its scan response" : "");
+  }
   g_scanned = true;
   const uint32_t start = millis();
   bool enough = false;
@@ -516,6 +582,7 @@ bool scan(bool full) {
     enough = g_nodes.sticky_back(g_adv, now) || (elapsed(now, start, kChooseScanMs) && g_nodes.choose(g_adv, now).any);
   }
   release_scan();
+  log_answers();
   note_network_id();
   return true;
 }
@@ -578,21 +645,26 @@ void set_surveying(bool on) {
   g_stats.surveying = on;
 }
 
-void start_survey() {
+void start_survey(bool active) {
   NimBLEScan *s = NimBLEDevice::getScan();
   s->setInterval(kSurveyIntervalMs);
   s->setWindow(kSurveyWindowMs);
+  ask_for_answers(s, active);
   if (!s->start(kSurveyMs, false, true)) {
+    release_scan();
+    g_survey_asks = false;
     logerror("mesh", "the survey scan would not start");
     return;
   }
   set_surveying(true);
-  logline("mesh", "listening for every advertiser for %us, beside the session", (unsigned)(kSurveyMs / 1000));
+  logline("mesh", "listening for every advertiser for %us, beside the session%s", (unsigned)(kSurveyMs / 1000),
+          active ? ", asking each for its scan response" : "");
 }
 
 void end_survey() {
   release_scan();
   set_surveying(false);
+  log_answers();
   note_network_id();
 }
 
@@ -1415,7 +1487,7 @@ End serve() {
         logline("mesh", "key exchange locked to %s after a lasting session", form_bytes(g_policy.form()));
       }
     }
-    if (g_survey.exchange(false) && !g_surveying) start_survey();
+    if (g_survey.exchange(false) && !g_surveying) start_survey(g_survey_active.exchange(false));
     if (g_surveying && !NimBLEDevice::getScan()->isScanning()) end_survey();
     absorb_commands();
     // One command per pass, notifications drained between them: the gateway answers each with
@@ -1541,12 +1613,13 @@ void task(void *) {
     }
     // The first scan after boot runs in full, and so does one the page asks for.
     const bool listen = g_survey.exchange(false);
+    const bool active = listen && g_survey_active.exchange(false);
     const bool rescan = listen || !c.any ||
                         (c.why != Why::Asked && (g_timed_out || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0)));
     g_reply_written = false;
     g_lasting = false;
     End end = End::Failed;
-    if ((!rescan || scan(listen || !g_scanned)) && !g_pause && choose_target(c) && connect(c.via) && handshake(end) &&
+    if ((!rescan || scan(listen || !g_scanned, active)) && !g_pause && choose_target(c) && connect(c.via) && handshake(end) &&
         settle(end, c.why == Why::Asked) && gate(end, c.why == Why::Asked)) {
       end = serve();
       if (g_surveying) end_survey();
@@ -1623,6 +1696,13 @@ void begin(Network *network, const uint8_t address[6]) {
   NimBLEScan *s = NimBLEDevice::getScan();
   s->setScanCallbacks(&g_scan_callbacks, true);  // every advertisement: the RSSI stays current
   s->setActiveScan(false);
+  // Every report is read in onResult. Kept, every advertiser in range stayed in the heap until the
+  // scan ended: beside WiFi and a web reply, the host ran out of memory (abort in
+  // NimBLEAdvertisedDevice's constructor).
+  s->setMaxResults(0);
+  if (const int rc = ble_gap_event_listener_register(&g_gap_listener, on_gap, nullptr)) {
+    logerror("mesh", "scan responses will not be counted: listener refused (%d)", rc);
+  }
   g_client = NimBLEDevice::createClient();
   g_client->setClientCallbacks(&g_client_callbacks, false);
   g_client->setConnectTimeout(kConnectTimeoutMs);
@@ -1663,7 +1743,10 @@ uint8_t commands(JournalEntry *out, uint8_t cap) {
 
 void reconnect() { g_reconnect = true; }
 
-void survey() { g_survey = true; }
+void survey(bool active) {
+  g_survey_active = active;
+  g_survey = true;
+}
 
 bool connect_via(int16_t unit) {
   std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -1727,6 +1810,7 @@ uint8_t advertisers(Advertiser *out, uint8_t cap) {
     a.distrusted = !s.network && g_nodes.distrusted(s.unit);
     a.cooling_ms = s.network ? 0 : g_nodes.cool_left_ms(s.unit, now);
     a.age_ms = now - s.seen;
+    a.scan_responses = s.scan_responses;
   }
   for (uint8_t i = 1; i < n; i++) {  // strongest first
     for (uint8_t j = i; j > 0 && out[j].rssi > out[j - 1].rssi; j--) {

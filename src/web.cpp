@@ -346,6 +346,9 @@ __attribute__((noinline)) void build_status(JsonDocument &doc) {
     link["param_request"] = nullptr;
   }
   link["surveying"] = s.surveying;
+  link["active_survey"] = s.active_survey;
+  number_or_null(link["scan_responses_units"], s.active_survey, s.scan_responses_units);
+  number_or_null(link["scan_responses_other"], s.active_survey, s.scan_responses_other);
   link["pending"] = s.pending;
   link["pending_dropped"] = s.pending_dropped;
 
@@ -366,6 +369,7 @@ __attribute__((noinline)) void build_status(JsonDocument &doc) {
     number_or_null(a["cooling_s"], adv[i].cooling_ms != 0, (adv[i].cooling_ms + 999) / 1000);
     a["distrusted"] = adv[i].distrusted;
     a["age_s"] = adv[i].age_ms / 1000;
+    number_or_null(a["scan_responses"], s.active_survey, adv[i].scan_responses);
   }
 
   JsonObject net = doc["network"].to<JsonObject>();
@@ -1164,7 +1168,12 @@ void start() {
   route("/api/connect", HTTP_POST, connect_through);
   route("/api/survey", HTTP_POST, [] {
     if (!same_origin()) return;
-    mesh::survey();
+    const String active = server.arg("active");
+    if (active.length() && active != "0" && active != "1") {
+      reply_json(400, false, nullptr, "active must be 0 or 1");
+      return;
+    }
+    mesh::survey(active == "1");
     reply_json(202, true, "listening", mesh::ready() ? "listening beside the session" : "listening on the next attempt");
   });
   route("/api/refresh", HTTP_POST, [] {

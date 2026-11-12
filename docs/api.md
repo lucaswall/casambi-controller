@@ -108,7 +108,7 @@ build's ELF.
 | `POST /api/scene` | `id` |
 | `POST /api/reconnect` | none: end the Bluetooth session and start over |
 | `POST /api/connect` | `via=<unit id>` heard as a node, or `via=network` |
-| `POST /api/survey` | none: listen for every advertiser for ~10 s; read `heard[]` after |
+| `POST /api/survey` | optional `active=1`: listen for every advertiser (6 s between sessions, 10 s beside one); read `heard[]` after. Active, it sends each a scan request and counts the answers (below) |
 | `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation). A TLS session needs heap that Bluetooth holds: when there is not enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board too |
 | `POST /api/reboot` | none (below) |
 
@@ -123,6 +123,17 @@ and the units' first reports are being read, 4 s at most). The other actions rep
 `"ticket": null`. A refusal is `{"ok": false, "ticket": null, "error": "..."}` with 400 (bad
 parameter), 403 (another origin), 404 (no such light, group, scene or ticket) or 503 (not taken:
 the queue was full, or the radio task never started). A 503 carries the refused command's ticket.
+
+### Does a unit hear the board?
+
+`POST /api/survey?active=1` sends every advertiser a scan request, which changes nothing on a
+unit. After it, `heard[].scan_responses` counts each unit's answers, `link.scan_responses_units`
+and `link.scan_responses_other` the totals from this network and from every other device, and
+the log sums it up. A connectable advertisement must be answered, so a unit that answers proves
+it hears the board. Units heard loudly that never answer, while other devices do, are not hearing
+it, and a connection request then fails the same way (`0x23e`, "the connection was never
+established"). All of them are `null` until an active survey
+has run, and again after a passive one.
 
 ### Did the light change?
 
