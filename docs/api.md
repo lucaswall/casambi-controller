@@ -44,6 +44,9 @@ them and `src/web.cpp` to the same list of routes.
 | `GET /api/debug` | Everything in one document, for a bug report (below) |
 | `GET /log`, `GET /errors` | The same rings as plain text |
 
+`/api/status` is built and sent a part at a time, like the debug document: a part that ran out
+of memory is `null` and named in `truncated`, which is present only then.
+
 `link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
 `ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
 

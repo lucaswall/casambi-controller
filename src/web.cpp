@@ -255,279 +255,337 @@ const char *unit_name(int id) {
 // The copies are static: off the loop task's stack (the advertisers alone are 1.3 KB), and not
 // const, because ArduinoJson 7 stores a const char array by pointer and serialises it after this
 // returns.
-__attribute__((noinline)) void build_status(JsonDocument &doc) {
+// The copies are static: off the loop task's stack (the advertisers alone are 1.3 KB), and not
+// const, because ArduinoJson 7 stores a const char array by pointer and serialises it after this
+// returns. One part a call, under its own key: the stats are read with the first.
+enum class Part : uint8_t { Link, Heard, Answerers, Network, Lights, Groups, Scenes, Device };
+
+struct StatusPart {
+  Part part;
+  const char *name;
+};
+constexpr StatusPart kStatusParts[] = {{Part::Link, "link"},       {Part::Heard, "heard"},   {Part::Answerers, "answerers"},
+                                       {Part::Network, "network"}, {Part::Lights, "lights"}, {Part::Groups, "groups"},
+                                       {Part::Scenes, "scenes"},   {Part::Device, "device"}};
+
+__attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
   static mesh::Stats s;
-  s = mesh::stats();
+  if (part == Part::Link) s = mesh::stats();
 
-  JsonObject link = doc["link"].to<JsonObject>();
-  link["phase"] = mesh::phase_name(s.phase);
-  link["ready"] = s.phase == mesh::Phase::Ready;
-  link["gateway_unit"] = s.gateway_unit;
-  link["gateway_name"] = unit_name(s.gateway_unit);
-  link["via"] = s.via_unit == kNoUnit ? nullptr : s.via_address;
-  link["via_unit"] = s.via_unit;
-  link["via_name"] = unit_name(s.via_unit);
-  link["via_reason"] = s.via_unit == kNoUnit ? nullptr : s.via_reason;
-  number_or_null(link["via_advert_rssi"], s.via_advert_rssi != 0, s.via_advert_rssi);
-  link["node_failures"] = s.node_failures;
-  if (s.auth_bytes >= 0) {
-    JsonObject auth = link["auth"].to<JsonObject>();
-    number_or_null(auth["code"], s.auth_code >= 0, s.auth_code);
-    auth["bytes"] = s.auth_bytes;
-    number_or_null(auth["role"], s.auth_role >= 0, s.auth_role);
-  } else {
-    link["auth"] = nullptr;
-  }
-  if (s.node_bytes) {
-    JsonObject node = link["node"].to<JsonObject>();
-    node["version"] = s.node_version;
-    node["mtu"] = s.node_mtu;
-    node["flags"] = s.node_flags;
-    node["bytes"] = s.node_bytes;
-  } else {
-    link["node"] = nullptr;
-  }
-  link["kex_form"] = s.kex_form == KexForm::App ? "app" : "casambi-bt";
-  link["kex_locked"] = s.kex_locked;
-  if (s.burst_units >= 0) {
-    JsonObject b = link["burst"].to<JsonObject>();
-    number_or_null(b["first_ms"], s.burst_first_ms >= 0, s.burst_first_ms);
-    b["units"] = s.burst_units;
-    b["online"] = s.burst_online;
-    b["ms"] = s.burst_ms;
-  } else {
-    link["burst"] = nullptr;
-  }
-  number_or_null(link["gateway_rssi"], s.gateway_rssi != 0, s.gateway_rssi);
-  number_or_null(link["link_rssi"], s.link_rssi != 0, s.link_rssi);
-  number_or_null(link["settled_rssi"], s.settled_rssi != 0, s.settled_rssi);
-  link["rolls"] = s.rolls;
-  link["session_s"] = s.session_ms / 1000;
-  link["valid_rx_age_s"] = s.valid_rx_age_ms / 1000;
-  link["longest_gap_ms"] = s.longest_gap_ms;
-  link["longest_s"] = s.longest_session_ms / 1000;
-  link["last_reconnect_ms"] = s.last_reconnect_ms;
-  link["attempts"] = s.attempts;
-  link["sessions"] = s.sessions;
-  link["drops"] = s.drops;
-  link["drops_timeout"] = s.drops_timeout;
-  link["drops_closed"] = s.drops_closed;
-  link["drops_desync"] = s.drops_desync;
-  link["drops_other"] = s.drops_other;
-  link["failures"] = s.failures;
-  link["last_failure"] = s.last_failure;
-  link["last_disconnect"] = s.last_disconnect;
-  link["interval_ms"] = s.interval_us / 1000.0;
-  link["supervision_ms"] = s.supervision_ms;
-  link["mtu"] = s.mtu;
-  link["packets_in"] = s.packets_in;
-  link["packets_out"] = s.packets_out;
-  link["bad_packets"] = s.bad_packets;
-  link["last_write_ms"] = s.last_write_ms;
-  link["max_write_ms"] = s.max_write_ms;
-  link["switch_packets"] = s.switch_packets;
-  link["switch_frames"] = s.switch_frames;
-  link["switch_copies"] = s.switch_copies;
-  link["client_frames"] = s.client_frames;
-  if (s.config_bytes >= 0) {
-    JsonObject cfg = link["config"].to<JsonObject>();
-    cfg["bytes"] = s.config_bytes;
-    number_or_null(cfg["head"], s.config_bytes >= 2, s.config_head);
-  } else {
-    link["config"] = nullptr;
-  }
-  JsonObject confirm = link["confirm"].to<JsonObject>();
-  confirm["confirmed"] = s.confirm.confirmed;
-  confirm["unconfirmed"] = s.confirm.unconfirmed;
-  confirm["noop_reported"] = s.confirm.noop_reported;
-  confirm["noop_silent"] = s.confirm.noop_silent;
-  confirm["confirm_dropped"] = s.confirm.dropped;
-  confirm["last_latency_ms"] = s.confirm.last_latency_ms;
-  confirm["max_latency_ms"] = s.confirm.max_latency_ms;
-  link["param_requests"] = s.param_requests;
-  if (s.param_requests) {
-    JsonObject r = link["param_request"].to<JsonObject>();
-    r["interval_min_ms"] = s.last_request.interval_min * 1.25;
-    r["interval_max_ms"] = s.last_request.interval_max * 1.25;
-    r["latency"] = s.last_request.latency;
-    r["timeout_ms"] = s.last_request.timeout * 10;
-  } else {
-    link["param_request"] = nullptr;
-  }
-  link["surveying"] = s.surveying;
-  link["active_survey"] = s.active_survey;
-  const mesh::ProbeResult pr = mesh::probe_result();
-  if (pr.id) {
-    JsonObject o = link["probe"].to<JsonObject>();
-    o["id"] = pr.id;
-    o["state"] = pr.done ? "done" : pr.running ? "running" : "waiting";
-    o["address"] = pr.address;
-    o["type"] = pr.asked.type ? "random" : "public";
-    JsonObject a = o["asked"].to<JsonObject>();
-    a["interval_min"] = pr.asked.interval_min;
-    a["interval_max"] = pr.asked.interval_max;
-    a["latency"] = pr.asked.latency;
-    a["timeout"] = pr.asked.timeout;
-    a["scan_interval"] = pr.asked.scan_interval;
-    a["scan_window"] = pr.asked.scan_window;
-    a["retries"] = pr.asked.retries;
-    a["hold_ms"] = pr.asked.hold_ms;
-    o["connected"] = pr.connected;
-    o["held"] = pr.held;
-    hex_or_null(o["error"], pr.done && pr.error != 0, pr.error);
-    number_or_null(o["ms"], pr.done, pr.ms);
-    number_or_null(o["interval"], pr.connected, pr.interval);
-    number_or_null(o["latency"], pr.connected, pr.latency);
-    number_or_null(o["timeout"], pr.connected, pr.timeout);
-  } else {
-    link["probe"] = nullptr;
-  }
-  number_or_null(link["scan_responses_units"], s.active_survey, s.scan_responses_units);
-  number_or_null(link["scan_responses_other"], s.active_survey, s.scan_responses_other);
-  link["pending"] = s.pending;
-  link["pending_dropped"] = s.pending_dropped;
-
-  static mesh::Advertiser adv[mesh::kMaxAdvertisers];
-  const uint8_t nadv = mesh::advertisers(adv, mesh::kMaxAdvertisers);
-  JsonArray heard = doc["heard"].to<JsonArray>();
-  for (uint8_t i = 0; i < nadv; i++) {
-    JsonObject a = heard.add<JsonObject>();
-    a["address"] = adv[i].address;
-    a["rssi"] = adv[i].rssi;
-    a["network"] = adv[i].network;
-    a["connectable"] = adv[i].connectable;
-    a["unit"] = adv[i].unit;
-    a["name"] = unit_name(adv[i].unit);
-    a["len"] = adv[i].len;
-    a["protocol"] = adv[i].protocol;
-    a["candidate"] = adv[i].candidate;
-    number_or_null(a["cooling_s"], adv[i].cooling_ms != 0, (adv[i].cooling_ms + 999) / 1000);
-    a["distrusted"] = adv[i].distrusted;
-    a["age_s"] = adv[i].age_ms / 1000;
-    number_or_null(a["scan_responses"], s.active_survey, adv[i].scan_responses);
+  if (part == Part::Link) {
+    JsonObject link = doc["link"].to<JsonObject>();
+    link["phase"] = mesh::phase_name(s.phase);
+    link["ready"] = s.phase == mesh::Phase::Ready;
+    link["gateway_unit"] = s.gateway_unit;
+    link["gateway_name"] = unit_name(s.gateway_unit);
+    link["via"] = s.via_unit == kNoUnit ? nullptr : s.via_address;
+    link["via_unit"] = s.via_unit;
+    link["via_name"] = unit_name(s.via_unit);
+    link["via_reason"] = s.via_unit == kNoUnit ? nullptr : s.via_reason;
+    number_or_null(link["via_advert_rssi"], s.via_advert_rssi != 0, s.via_advert_rssi);
+    link["node_failures"] = s.node_failures;
+    if (s.auth_bytes >= 0) {
+      JsonObject auth = link["auth"].to<JsonObject>();
+      number_or_null(auth["code"], s.auth_code >= 0, s.auth_code);
+      auth["bytes"] = s.auth_bytes;
+      number_or_null(auth["role"], s.auth_role >= 0, s.auth_role);
+    } else {
+      link["auth"] = nullptr;
+    }
+    if (s.node_bytes) {
+      JsonObject node = link["node"].to<JsonObject>();
+      node["version"] = s.node_version;
+      node["mtu"] = s.node_mtu;
+      node["flags"] = s.node_flags;
+      node["bytes"] = s.node_bytes;
+    } else {
+      link["node"] = nullptr;
+    }
+    link["kex_form"] = s.kex_form == KexForm::App ? "app" : "casambi-bt";
+    link["kex_locked"] = s.kex_locked;
+    if (s.burst_units >= 0) {
+      JsonObject b = link["burst"].to<JsonObject>();
+      number_or_null(b["first_ms"], s.burst_first_ms >= 0, s.burst_first_ms);
+      b["units"] = s.burst_units;
+      b["online"] = s.burst_online;
+      b["ms"] = s.burst_ms;
+    } else {
+      link["burst"] = nullptr;
+    }
+    number_or_null(link["gateway_rssi"], s.gateway_rssi != 0, s.gateway_rssi);
+    number_or_null(link["link_rssi"], s.link_rssi != 0, s.link_rssi);
+    number_or_null(link["settled_rssi"], s.settled_rssi != 0, s.settled_rssi);
+    link["rolls"] = s.rolls;
+    link["session_s"] = s.session_ms / 1000;
+    link["valid_rx_age_s"] = s.valid_rx_age_ms / 1000;
+    link["longest_gap_ms"] = s.longest_gap_ms;
+    link["longest_s"] = s.longest_session_ms / 1000;
+    link["last_reconnect_ms"] = s.last_reconnect_ms;
+    link["attempts"] = s.attempts;
+    link["sessions"] = s.sessions;
+    link["drops"] = s.drops;
+    link["drops_timeout"] = s.drops_timeout;
+    link["drops_closed"] = s.drops_closed;
+    link["drops_desync"] = s.drops_desync;
+    link["drops_other"] = s.drops_other;
+    link["failures"] = s.failures;
+    link["last_failure"] = s.last_failure;
+    link["last_disconnect"] = s.last_disconnect;
+    link["interval_ms"] = s.interval_us / 1000.0;
+    link["supervision_ms"] = s.supervision_ms;
+    link["mtu"] = s.mtu;
+    link["packets_in"] = s.packets_in;
+    link["packets_out"] = s.packets_out;
+    link["bad_packets"] = s.bad_packets;
+    link["last_write_ms"] = s.last_write_ms;
+    link["max_write_ms"] = s.max_write_ms;
+    link["switch_packets"] = s.switch_packets;
+    link["switch_frames"] = s.switch_frames;
+    link["switch_copies"] = s.switch_copies;
+    link["client_frames"] = s.client_frames;
+    if (s.config_bytes >= 0) {
+      JsonObject cfg = link["config"].to<JsonObject>();
+      cfg["bytes"] = s.config_bytes;
+      number_or_null(cfg["head"], s.config_bytes >= 2, s.config_head);
+    } else {
+      link["config"] = nullptr;
+    }
+    JsonObject confirm = link["confirm"].to<JsonObject>();
+    confirm["confirmed"] = s.confirm.confirmed;
+    confirm["unconfirmed"] = s.confirm.unconfirmed;
+    confirm["noop_reported"] = s.confirm.noop_reported;
+    confirm["noop_silent"] = s.confirm.noop_silent;
+    confirm["confirm_dropped"] = s.confirm.dropped;
+    confirm["last_latency_ms"] = s.confirm.last_latency_ms;
+    confirm["max_latency_ms"] = s.confirm.max_latency_ms;
+    link["param_requests"] = s.param_requests;
+    if (s.param_requests) {
+      JsonObject r = link["param_request"].to<JsonObject>();
+      r["interval_min_ms"] = s.last_request.interval_min * 1.25;
+      r["interval_max_ms"] = s.last_request.interval_max * 1.25;
+      r["latency"] = s.last_request.latency;
+      r["timeout_ms"] = s.last_request.timeout * 10;
+    } else {
+      link["param_request"] = nullptr;
+    }
+    link["surveying"] = s.surveying;
+    link["active_survey"] = s.active_survey;
+    const mesh::ProbeResult pr = mesh::probe_result();
+    if (pr.id) {
+      JsonObject o = link["probe"].to<JsonObject>();
+      o["id"] = pr.id;
+      o["state"] = pr.done ? "done" : pr.running ? "running" : "waiting";
+      o["address"] = pr.address;
+      o["type"] = pr.asked.type ? "random" : "public";
+      JsonObject a = o["asked"].to<JsonObject>();
+      a["interval_min"] = pr.asked.interval_min;
+      a["interval_max"] = pr.asked.interval_max;
+      a["latency"] = pr.asked.latency;
+      a["timeout"] = pr.asked.timeout;
+      a["scan_interval"] = pr.asked.scan_interval;
+      a["scan_window"] = pr.asked.scan_window;
+      a["retries"] = pr.asked.retries;
+      a["hold_ms"] = pr.asked.hold_ms;
+      o["connected"] = pr.connected;
+      o["held"] = pr.held;
+      hex_or_null(o["error"], pr.done && pr.error != 0, pr.error);
+      number_or_null(o["ms"], pr.done, pr.ms);
+      number_or_null(o["interval"], pr.connected, pr.interval);
+      number_or_null(o["latency"], pr.connected, pr.latency);
+      number_or_null(o["timeout"], pr.connected, pr.timeout);
+    } else {
+      link["probe"] = nullptr;
+    }
+    number_or_null(link["scan_responses_units"], s.active_survey, s.scan_responses_units);
+    number_or_null(link["scan_responses_other"], s.active_survey, s.scan_responses_other);
+    link["pending"] = s.pending;
+    link["pending_dropped"] = s.pending_dropped;
   }
 
-  static mesh::Answerer ans[mesh::kMaxAnswerers];
-  const uint8_t nans = mesh::answerers(ans, mesh::kMaxAnswerers);
-  JsonArray answered = doc["answerers"].to<JsonArray>();
-  for (uint8_t i = 0; i < nans; i++) {
-    JsonObject a = answered.add<JsonObject>();
-    a["address"] = ans[i].address;
-    a["type"] = ans[i].type ? "random" : "public";
-    a["rssi"] = ans[i].rssi;
-    a["answers"] = ans[i].answers;
-    number_or_null(a["company"], ans[i].company >= 0, ans[i].company);
-    if (ans[i].name[0]) a["name"] = ans[i].name;
-    else a["name"] = nullptr;
+  if (part == Part::Heard) {
+    static mesh::Advertiser adv[mesh::kMaxAdvertisers];
+    const uint8_t nadv = mesh::advertisers(adv, mesh::kMaxAdvertisers);
+    JsonArray heard = doc["heard"].to<JsonArray>();
+    for (uint8_t i = 0; i < nadv; i++) {
+      JsonObject a = heard.add<JsonObject>();
+      a["address"] = adv[i].address;
+      a["rssi"] = adv[i].rssi;
+      a["network"] = adv[i].network;
+      a["connectable"] = adv[i].connectable;
+      a["unit"] = adv[i].unit;
+      a["name"] = unit_name(adv[i].unit);
+      a["len"] = adv[i].len;
+      a["protocol"] = adv[i].protocol;
+      a["candidate"] = adv[i].candidate;
+      number_or_null(a["cooling_s"], adv[i].cooling_ms != 0, (adv[i].cooling_ms + 999) / 1000);
+      a["distrusted"] = adv[i].distrusted;
+      a["age_s"] = adv[i].age_ms / 1000;
+      number_or_null(a["scan_responses"], s.active_survey, adv[i].scan_responses);
+    }
   }
 
-  JsonObject net = doc["network"].to<JsonObject>();
-  net["id_is_address"] = s.id_is_address;
-  net["name"] = g_network->name;
-  net["revision"] = g_network->revision;
-  net["protocol"] = g_network->protocol;
-  net["units"] = g_network->nunits;
-  net["groups"] = g_network->ngroups;
-  net["groups_skipped"] = g_network->groups_skipped;
-  net["cloud"] = g_hooks.cloud_status();
-  const int64_t age = g_hooks.cloud_age_s();
-  number_or_null(net["cloud_age_s"], age >= 0, age);
+  if (part == Part::Answerers) {
+    static mesh::Answerer ans[mesh::kMaxAnswerers];
+    const uint8_t nans = mesh::answerers(ans, mesh::kMaxAnswerers);
+    JsonArray answered = doc["answerers"].to<JsonArray>();
+    for (uint8_t i = 0; i < nans; i++) {
+      JsonObject a = answered.add<JsonObject>();
+      a["address"] = ans[i].address;
+      a["type"] = ans[i].type ? "random" : "public";
+      a["rssi"] = ans[i].rssi;
+      a["answers"] = ans[i].answers;
+      number_or_null(a["company"], ans[i].company >= 0, ans[i].company);
+      if (ans[i].name[0]) a["name"] = ans[i].name;
+      else a["name"] = nullptr;
+    }
+  }
 
-  JsonArray lights = doc["lights"].to<JsonArray>();
-  {
-    mesh::ModelLock hold;
-    for (uint8_t i = 0; i < g_network->nunits; i++) {
-      const Unit &u = g_network->units[i];
-      const FixtureType *t = g_network->type_of(u);
-      const LightKind kind = t ? light_kind(*t) : LightKind::None;
-      const int channels = kind == LightKind::Channels ? count_controls(*t, ControlType::Dimmer) : 0;
-      for (int ch = channels ? 0 : -1; ch < channels; ch++) {
-        JsonObject l = lights.add<JsonObject>();
-        l["id"] = u.device_id;
-        l["channel"] = ch;
-        l["name"] = u.name;
-        l["model"] = t ? t->model : "unknown type";
-        l["kind"] = kind_name(kind);
-        l["reported"] = u.reported;
-        l["online"] = u.online;
-        l["unconfirmed"] = u.unconfirmed;
-        if (!t || kind == LightKind::None) continue;
-        if (ch >= 0) {
-          const Control *c = nth_control(*t, ControlType::Dimmer, static_cast<uint8_t>(ch));
-          const uint32_t v = get_bits(u.raw, t->state_len, c->offset, c->length);
-          l["on"] = v != 0;
-          l["brightness"] = to_brightness(v, c->length);
-        } else {
-          l["on"] = unit_is_on(u, *t);
-          if (kind == LightKind::Dimmer) {
-            const Control *c = nth_control(*t, ControlType::Dimmer, 0);
-            l["brightness"] = to_brightness(get_bits(u.raw, t->state_len, c->offset, c->length), c->length);
+  if (part == Part::Network) {
+    JsonObject net = doc["network"].to<JsonObject>();
+    net["id_is_address"] = s.id_is_address;
+    net["name"] = g_network->name;
+    net["revision"] = g_network->revision;
+    net["protocol"] = g_network->protocol;
+    net["units"] = g_network->nunits;
+    net["groups"] = g_network->ngroups;
+    net["groups_skipped"] = g_network->groups_skipped;
+    net["cloud"] = g_hooks.cloud_status();
+    const int64_t age = g_hooks.cloud_age_s();
+    number_or_null(net["cloud_age_s"], age >= 0, age);
+  }
+
+  if (part == Part::Lights) {
+    JsonArray lights = doc["lights"].to<JsonArray>();
+    {
+      mesh::ModelLock hold;
+      for (uint8_t i = 0; i < g_network->nunits; i++) {
+        const Unit &u = g_network->units[i];
+        const FixtureType *t = g_network->type_of(u);
+        const LightKind kind = t ? light_kind(*t) : LightKind::None;
+        const int channels = kind == LightKind::Channels ? count_controls(*t, ControlType::Dimmer) : 0;
+        for (int ch = channels ? 0 : -1; ch < channels; ch++) {
+          JsonObject l = lights.add<JsonObject>();
+          l["id"] = u.device_id;
+          l["channel"] = ch;
+          l["name"] = u.name;
+          l["model"] = t ? t->model : "unknown type";
+          l["kind"] = kind_name(kind);
+          l["reported"] = u.reported;
+          l["online"] = u.online;
+          l["unconfirmed"] = u.unconfirmed;
+          if (!t || kind == LightKind::None) continue;
+          if (ch >= 0) {
+            const Control *c = nth_control(*t, ControlType::Dimmer, static_cast<uint8_t>(ch));
+            const uint32_t v = get_bits(u.raw, t->state_len, c->offset, c->length);
+            l["on"] = v != 0;
+            l["brightness"] = to_brightness(v, c->length);
+          } else {
+            l["on"] = unit_is_on(u, *t);
+            if (kind == LightKind::Dimmer) {
+              const Control *c = nth_control(*t, ControlType::Dimmer, 0);
+              l["brightness"] = to_brightness(get_bits(u.raw, t->state_len, c->offset, c->length), c->length);
+            }
           }
         }
       }
     }
   }
-  // All lights first, then each group, as Home Assistant reads them.
-  JsonArray groups = doc["groups"].to<JsonArray>();
-  {
-    mesh::ModelLock hold;
-    for (int g = -1; g < g_network->ngroups; g++) {
-      const GroupLight l = group_light(*g_network, g_network->members(g));
-      JsonObject o = groups.add<JsonObject>();
-      if (g < 0) {
-        o["id"] = "all";
-        o["name"] = "All lights";
-      } else {
-        o["id"] = g_network->groups[g].id;
-        o["name"] = g_network->groups[g].name;
+
+  if (part == Part::Groups) {
+    // All lights first, then each group, as Home Assistant reads them.
+    JsonArray groups = doc["groups"].to<JsonArray>();
+    {
+      mesh::ModelLock hold;
+      for (int g = -1; g < g_network->ngroups; g++) {
+        const GroupLight l = group_light(*g_network, g_network->members(g));
+        JsonObject o = groups.add<JsonObject>();
+        if (g < 0) {
+          o["id"] = "all";
+          o["name"] = "All lights";
+        } else {
+          o["id"] = g_network->groups[g].id;
+          o["name"] = g_network->groups[g].name;
+        }
+        o["lights"] = l.lights;
+        o["lights_on"] = l.on;
+        o["dims"] = l.dims;
+        o["reported"] = l.reported;
+        o["online"] = l.online;
+        o["on"] = l.on > 0;
+        if (l.dims && l.on) o["brightness"] = l.brightness;
       }
-      o["lights"] = l.lights;
-      o["lights_on"] = l.on;
-      o["dims"] = l.dims;
-      o["reported"] = l.reported;
-      o["online"] = l.online;
-      o["on"] = l.on > 0;
-      if (l.dims && l.on) o["brightness"] = l.brightness;
     }
   }
-  JsonArray scenes = doc["scenes"].to<JsonArray>();
-  for (uint8_t i = 0; i < g_network->nscenes; i++) {
-    JsonObject sc = scenes.add<JsonObject>();
-    sc["id"] = g_network->scenes[i].id;
-    sc["name"] = g_network->scenes[i].name;
+
+  if (part == Part::Scenes) {
+    JsonArray scenes = doc["scenes"].to<JsonArray>();
+    for (uint8_t i = 0; i < g_network->nscenes; i++) {
+      JsonObject sc = scenes.add<JsonObject>();
+      sc["id"] = g_network->scenes[i].id;
+      sc["name"] = g_network->scenes[i].name;
+    }
   }
 
-  JsonObject dev = doc["device"].to<JsonObject>();
-  dev["build"] = g_build;
-  dev["uptime_s"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000);  // millis() wraps at 49.7 days
-  dev["reset"] = g_hooks.reset_reason();
-  dev["restart_cause"] = *restart::cause() ? restart::cause() : nullptr;
-  dev["boots"] = restart::boots();
-  dev["heap"] = ESP.getFreeHeap();
-  dev["heap_min"] = ESP.getMinFreeHeap();
-  dev["heap_max_block"] = ESP.getMaxAllocHeap();  // a TLS session needs one large block
-  dev["stack_loop_free"] = uxTaskGetStackHighWaterMark(nullptr);  // this handler runs on the loop task
-  dev["stack_mesh_free"] = mesh::stack_free();
-  dev["errors"] = errors_logged();
-  dev["wifi"] = net::connected();
-  dev["ip"] = net::ip();
-  dev["wifi_rssi"] = net::rssi();
-  number_or_null(dev["wifi_channel"], net::connected(), WiFi.channel());
-  if (net::connected()) {
-    dev["bssid"] = WiFi.BSSIDstr();
-  } else {
-    dev["bssid"] = nullptr;
+  if (part == Part::Device) {
+    JsonObject dev = doc["device"].to<JsonObject>();
+    dev["build"] = g_build;
+    dev["uptime_s"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000);  // millis() wraps at 49.7 days
+    dev["reset"] = g_hooks.reset_reason();
+    dev["restart_cause"] = *restart::cause() ? restart::cause() : nullptr;
+    dev["boots"] = restart::boots();
+    dev["heap"] = ESP.getFreeHeap();
+    dev["heap_min"] = ESP.getMinFreeHeap();
+    dev["heap_max_block"] = ESP.getMaxAllocHeap();  // a TLS session needs one large block
+    dev["stack_loop_free"] = uxTaskGetStackHighWaterMark(nullptr);  // this handler runs on the loop task
+    dev["stack_mesh_free"] = mesh::stack_free();
+    dev["errors"] = errors_logged();
+    dev["wifi"] = net::connected();
+    dev["ip"] = net::ip();
+    dev["wifi_rssi"] = net::rssi();
+    number_or_null(dev["wifi_channel"], net::connected(), WiFi.channel());
+    if (net::connected()) {
+      dev["bssid"] = WiFi.BSSIDstr();
+    } else {
+      dev["bssid"] = nullptr;
+    }
+    dev["mqtt"] = ha_mqtt::state();
+    const int64_t pub = ha_mqtt::publish_age_s();
+    number_or_null(dev["mqtt_publish_age_s"], pub >= 0, pub);
+    dev["mqtt_reconnects"] = ha_mqtt::reconnects();
   }
-  dev["mqtt"] = ha_mqtt::state();
-  const int64_t pub = ha_mqtt::publish_age_s();
-  number_or_null(dev["mqtt_publish_age_s"], pub >= 0, pub);
-  dev["mqtt_reconnects"] = ha_mqtt::reconnects();
+}
+
+// Built and sent a part at a time: the whole document at once needed more heap than a session
+// leaves, and lwIP then had none to send it with. A part that runs out of memory is null and
+// named in truncated.
+void write_status(Print &out) {
+  JsonDocument doc;
+  char truncated[80] = "";
+  for (const StatusPart &p : kStatusParts) {
+    doc.clear();
+    build_status(doc, p.part);
+    out.print(p.part == Part::Link ? "{\"" : ",\"");
+    out.print(p.name);
+    out.print("\":");
+    if (!doc.overflowed()) {
+      serializeJson(doc[p.name], out);
+      continue;
+    }
+    out.print("null");
+    const size_t used = strlen(truncated);
+    snprintf(truncated + used, sizeof truncated - used, "%s\"%s\"", used ? "," : "", p.name);
+  }
+  if (*truncated) {
+    out.print(R"(,"truncated":[)");
+    out.print(truncated);
+    out.print(']');
+  }
+  out.print('}');
 }
 
 void send_status() {
-  JsonDocument doc;
-  build_status(doc);
-  send_json(doc);
+  Chunked out("application/json");
+  write_status(out);
 }
 
 // One entry per unit, lights or not, for the page's raw table while it is open: the live states,
@@ -939,9 +997,8 @@ void send_debug() {
   build_settings(doc.to<JsonObject>());
   section("settings", doc, true);
   doc.clear();
-  build_status(doc);
-  section("status", doc, true);
-  doc.clear();
+  out.print(R"(,"status":)");
+  write_status(out);
   build_units(doc.to<JsonArray>());
   section("units", doc, true);
   doc.clear();

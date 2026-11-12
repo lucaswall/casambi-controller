@@ -1540,8 +1540,9 @@ End serve() {
   g_settling = false;
   char back[40] = "";
   if (g_was_dropped) snprintf(back, sizeof back, ", back %ums after the drop", (unsigned)s.last_reconnect_ms);
-  logline("mesh", "ready: interval %ums, timeout %ums, mtu %u, rolls %u%s", (unsigned)(s.interval_us / 1000),
-          (unsigned)s.supervision_ms, s.mtu, g_rolls, back);
+  logline("mesh", "ready: interval %ums, timeout %ums, mtu %u, rolls %u%s; heap %u, largest block %u, stack %u free",
+          (unsigned)(s.interval_us / 1000), (unsigned)s.supervision_ms, s.mtu, g_rolls, back,
+          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   g_was_dropped = false;
   g_rolls = 0;
   Rx rx;
