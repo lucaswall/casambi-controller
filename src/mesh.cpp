@@ -67,10 +67,13 @@ constexpr int32_t kSlowConfirmMs = 500;  // ten times the 54 ms a field echo too
 constexpr uint8_t kFrameLines = 16;
 constexpr uint32_t kFrameWindowMs = 10000;
 constexpr size_t kRxMax = 244;  // a notification's payload at an MTU of 247
-constexpr UBaseType_t kRxDepth = 24;
+// A full state burst is a handful of notifications (28 units in a few packets), drained between
+// commands; an overflow is counted in the log.
+constexpr UBaseType_t kRxDepth = 16;
 constexpr UBaseType_t kCmdDepth = kPendingCommands;
 constexpr uint8_t kDesyncAfter = 8;  // packets in a row failing their MAC: the keys no longer match
-constexpr uint32_t kStackBytes = 12288;
+// About 4 KB used at its deepest, through the P-256 handshake and a session (stack_mesh_free).
+constexpr uint32_t kStackBytes = 8192;
 // The main loop restarts the board when this task stops, and this task does the same for the loop.
 // Longer than the slowest thing the loop does on purpose: a cloud fetch, 90 s and the overrun of
 // its last request at most (cloud.cpp).
