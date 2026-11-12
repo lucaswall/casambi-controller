@@ -115,6 +115,7 @@ struct Probe {
   uint16_t scan_interval, scan_window;
   uint8_t retries;  // NimBLE's own redials after a 0x3e, 0-7
   uint16_t hold_ms;  // how long to keep the link before hanging up
+  uint8_t repeat;    // dials in a row, 1-50: each a connect, a hold, a hang-up
   // Listen for the target's advertisements for 5 s, send the request with no redials, keep listening
   // until it links or fails, then 5 s more. A peer that received the request stops advertising that
   // address until about six intervals have passed; one that did not keeps advertising.
@@ -134,6 +135,8 @@ struct ProbeResult {
   uint16_t interval, latency, timeout;  // what the link settled on, in Bluetooth units
   // With watch: the target's advertisements heard before, during and after the request, and when
   // the first of each came (ms from the start of that stretch, -1 none).
+  uint8_t tries, links;  // with repeat: dials made and dials that linked
+  char outcomes[52];     // one letter a dial: L linked, x never established (0x3e), t timed out, ? other
   bool requested;        // the request went out (the advertisement was found)
   uint32_t request_ms;   // from the dial to the request
   uint32_t window_ms;    // from the request to the link or its failure
@@ -154,6 +157,20 @@ struct Answerer {
 };
 constexpr uint8_t kMaxAnswerers = 12;
 uint8_t answerers(Answerer *out, uint8_t cap);  // strongest first
+
+// Radio settings an agent can change to test what linking depends on; not kept across boots.
+struct Radio {
+  bool bt_sleep;  // the controller's modem sleep between radio events, on by default
+  bool coex_ble;  // coexistence gives BLE the larger share of the radio (ESP_COEX_BLE_ST_MESH_CONFIG)
+  bool sessions;  // the task dials sessions; off, it ends the one up and runs only probes
+};
+struct TxPower {
+  int8_t default_dbm, adv_dbm, scan_dbm, conn0_dbm;  // -128: could not be read
+};
+Radio radio();
+TxPower tx_power();
+// False: a controller call failed; why says which. The settings that did apply stay applied.
+bool set_radio(const Radio &r, char *why, size_t cap);
 
 // The address and type a unit (-1: the network) was last heard advertising from. False: not heard.
 bool advert_address(int16_t unit, uint8_t addr[6], uint8_t &type);

@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <esp_bt.h>
+#include <esp_coexist.h>
 // Tells the core this firmware uses BLE: otherwise its startup releases the BLE controller's memory,
 // as for a sketch with no Bluetooth, and NimBLE's controller init fails later.
 #include <esp32-hal-alloc-ble-mem.h>
@@ -102,6 +104,8 @@ std::atomic<bool> g_reconnect{false};
 std::atomic<bool> g_survey{false};
 std::atomic<bool> g_survey_active{false};
 std::atomic<bool> g_probe_waiting{false};
+std::atomic<bool> g_sessions{true};
+Radio g_radio{true, false, true};  // written by the web task only
 ProbeResult g_probe;  // under g_stats_lock
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
@@ -1917,36 +1921,61 @@ void run_probe() {
     }
     return;
   }
-  g_client->setConnectRetries(p.retries);
-  g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
-  const uint32_t start = millis();
-  const bool connected = g_client->connect(target, true, false, false);
-  const uint32_t ms = millis() - start;
+  const uint8_t repeat = p.repeat ? p.repeat : 1;
+  bool connected = false;
+  uint32_t ms = 0;
+  for (uint8_t i = 0; i < repeat && !g_pause; i++) {
+    g_link_lost = false;
+    g_disconnect_reason = 0;
+    g_client->setConnectRetries(p.retries);
+    g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
+    const uint32_t start = millis();
+    const bool linked = g_client->connect(target, true, false, false);
+    ms = millis() - start;
+    r.tries++;
+    char outcome = 'L';
+    if (linked) {
+      connected = true;
+      r.links++;
+      const NimBLEConnInfo info = g_client->getConnInfo();
+      r.interval = info.getConnInterval();
+      r.latency = info.getConnLatency();
+      r.timeout = info.getConnTimeout();
+      const uint32_t at = millis();
+      while (!elapsed(millis(), at, p.hold_ms) && g_client->isConnected() && !g_pause) {
+        beat();
+        vTaskDelay(pdMS_TO_TICKS(50));
+      }
+      r.held = g_client->isConnected();
+      if (!r.held) {
+        r.error = g_disconnect_reason;
+        outcome = 'd';
+      }
+    } else {
+      r.error = g_client->getLastError();
+      outcome = r.error == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT) ? 'x' : r.error == BLE_HS_ETIMEOUT ? 't' : '?';
+    }
+    if (i < sizeof r.outcomes - 1) r.outcomes[i] = outcome;
+    hang_up();
+    const uint32_t gap = millis();
+    while (!elapsed(millis(), gap, 200)) {
+      beat();
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
   r.connected = connected;
   r.ms = ms;
-  if (connected) {
-    const NimBLEConnInfo info = g_client->getConnInfo();
-    r.interval = info.getConnInterval();
-    r.latency = info.getConnLatency();
-    r.timeout = info.getConnTimeout();
-    const uint32_t at = millis();
-    while (!elapsed(millis(), at, p.hold_ms) && g_client->isConnected() && !g_pause) {
-      beat();
-      vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    r.held = g_client->isConnected();
-    if (!r.held) r.error = g_disconnect_reason;
-  } else {
-    r.error = g_client->getLastError();
-  }
-  hang_up();
   g_client->setConnectRetries(kConnectRetries);
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_probe = r;
   }
   g_probe_waiting = false;
-  if (!connected) {
+  if (repeat > 1) {
+    logline("mesh", "probe %u: %s interval %u-%u, timeout %u, %u redials: %u of %u dials linked [%s]; last error 0x%x",
+            (unsigned)id, address, p.interval_min, p.interval_max, p.timeout, p.retries, r.links, r.tries, r.outcomes,
+            r.error);
+  } else if (!connected) {
     logline("mesh", "probe %u: %s type %u, interval %u-%u, timeout %u, scan %u/%u, %u redials: no link (0x%x) after %ums: %s",
             (unsigned)id, address, p.type, p.interval_min, p.interval_max, p.timeout, p.scan_interval, p.scan_window,
             p.retries, r.error, (unsigned)ms, error_name(r.error));
@@ -1971,6 +2000,11 @@ void task(void *) {
     }
     if (g_probe_waiting) {
       run_probe();
+      continue;
+    }
+    if (!g_sessions) {
+      set_phase(Phase::Idle);
+      idle(1000);
       continue;
     }
     g_reconnect = false;
@@ -2131,7 +2165,48 @@ Probe probe_defaults() {
   p.scan_window = 16;
   p.retries = 0;
   p.hold_ms = 3000;
+  p.repeat = 1;
   return p;
+}
+
+Radio radio() { return g_radio; }
+
+int8_t level_dbm(esp_ble_power_type_t type) {
+  const esp_power_level_t l = esp_ble_tx_power_get(type);
+  return l >= ESP_PWR_LVL_N12 && l <= ESP_PWR_LVL_P9 ? static_cast<int8_t>(-12 + 3 * static_cast<int>(l)) : -128;
+}
+
+TxPower tx_power() {
+  return {level_dbm(ESP_BLE_PWR_TYPE_DEFAULT), level_dbm(ESP_BLE_PWR_TYPE_ADV), level_dbm(ESP_BLE_PWR_TYPE_SCAN),
+          level_dbm(ESP_BLE_PWR_TYPE_CONN_HDL0)};
+}
+
+bool set_radio(const Radio &r, char *why, size_t cap) {
+  if (r.bt_sleep != g_radio.bt_sleep) {
+    const esp_err_t e = r.bt_sleep ? esp_bt_sleep_enable() : esp_bt_sleep_disable();
+    if (e != ESP_OK) {
+      snprintf(why, cap, "Bluetooth modem sleep %s: %s", r.bt_sleep ? "on" : "off", esp_err_to_name(e));
+      return false;
+    }
+    g_radio.bt_sleep = r.bt_sleep;
+  }
+  if (r.coex_ble != g_radio.coex_ble) {
+    const esp_err_t e = r.coex_ble ? esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG)
+                                   : esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
+    if (e != ESP_OK) {
+      snprintf(why, cap, "coexistence preference %s: %s", r.coex_ble ? "BLE" : "balanced", esp_err_to_name(e));
+      return false;
+    }
+    g_radio.coex_ble = r.coex_ble;
+  }
+  if (r.sessions != g_radio.sessions) {
+    g_sessions = r.sessions;
+    if (!r.sessions) g_reconnect = true;  // ends the session up
+    g_radio.sessions = r.sessions;
+  }
+  logline("mesh", "radio: Bluetooth modem sleep %s, coexistence %s, sessions %s", g_radio.bt_sleep ? "on" : "off",
+          g_radio.coex_ble ? "prefers BLE" : "balanced", g_radio.sessions ? "dialled" : "paused");
+  return true;
 }
 
 uint8_t answerers(Answerer *out, uint8_t cap) {

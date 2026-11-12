@@ -114,6 +114,7 @@ build's ELF.
 | `POST /api/survey` | optional `active=1`: listen for every advertiser (6 s between sessions, 10 s beside one); read `heard[]` after. Active, it sends each a scan request and counts the answers (below) |
 | `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation). A TLS session needs heap that Bluetooth holds: when there is not enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board too |
 | `POST /api/probe` | `via=<unit id>\|network` or `address=` (with `type=public\|random`), and optional connection parameters (below) |
+| `POST /api/radio` | `bt_sleep`, `coex_ble`, `sessions`, each 0 or 1 (below) |
 | `POST /api/reboot` | none (below) |
 
 Parameters go in the query string. Light, group and scene commands reply
@@ -160,6 +161,18 @@ address until about six connection intervals have passed; one that missed it kee
 With `interval_min=interval_max=800` (1 s) the pause is about 6 s; at 3200 (4 s) this
 controller sent no request at all. Watch the network address:
 a unit keeps advertising its own address while connected, but not the network's.
+
+### Test settings
+
+`POST /api/probe?repeat=N` (1-50) dials N times in a row and counts the links: `link.probe`
+carries `tries`, `links` and `outcomes`, a letter a dial (`L` linked, `d` linked then dropped,
+`x` never established, `t` timed out). With `retries=0` it measures the chance one request links.
+
+`POST /api/radio` changes what the radio does until the next boot, for comparing those rates:
+`bt_sleep=0` keeps the Bluetooth controller awake between events, `coex_ble=1` asks Wi-Fi/Bluetooth
+coexistence to give BLE the larger share, and `sessions=0` ends the session and dials none, so
+probes run at once (set it back to 1 after). `link.radio` shows the settings and the controller's
+TX power levels.
 
 ### Did the light change?
 

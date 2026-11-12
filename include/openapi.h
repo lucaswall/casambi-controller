@@ -715,6 +715,17 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       "description": "How long to keep the link before hanging up; 3000 by default"
      },
      {
+      "name": "repeat",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "description": "Dials in a row, each a connect, the hold and a hang-up: link.probe.tries, links and outcomes (one letter a dial: L linked, d linked then dropped, x never established 0x3e, t timed out, ? other). Use with retries=0 to measure the chance a single request links"
+     },
+     {
       "name": "watch",
       "in": "query",
       "required": false,
@@ -754,6 +765,80 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "409": {
       "description": "A probe is already waiting",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/radio": {
+   "post": {
+    "summary": "Settings for testing what linking depends on, any subset; not kept across boots. link.radio in /api/status shows them with the controller's TX power levels",
+    "parameters": [
+     {
+      "name": "bt_sleep",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [
+        0,
+        1
+       ]
+      },
+      "description": "The Bluetooth controller's modem sleep between radio events; 1 by default"
+     },
+     {
+      "name": "coex_ble",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [
+        0,
+        1
+       ]
+      },
+      "description": "1: Wi-Fi/Bluetooth coexistence gives BLE the larger share of the radio (ESP_COEX_BLE_ST_MESH_CONFIG); 0 by default"
+     },
+     {
+      "name": "sessions",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [
+        0,
+        1
+       ]
+      },
+      "description": "0: end the session up and dial none, so probes run at once; 1 by default"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Applied",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
+     },
+     "503": {
+      "description": "A controller call failed; the settings before it stay applied",
       "content": {
        "application/json": {
         "schema": {

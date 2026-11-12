@@ -370,6 +370,18 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
     }
     link["surveying"] = s.surveying;
     link["active_survey"] = s.active_survey;
+    {
+      const mesh::Radio rd = mesh::radio();
+      const mesh::TxPower tx = mesh::tx_power();
+      JsonObject o = link["radio"].to<JsonObject>();
+      o["bt_sleep"] = rd.bt_sleep;
+      o["coex_ble"] = rd.coex_ble;
+      o["sessions"] = rd.sessions;
+      number_or_null(o["tx_default_dbm"], tx.default_dbm != -128, tx.default_dbm);
+      number_or_null(o["tx_adv_dbm"], tx.adv_dbm != -128, tx.adv_dbm);
+      number_or_null(o["tx_scan_dbm"], tx.scan_dbm != -128, tx.scan_dbm);
+      number_or_null(o["tx_conn0_dbm"], tx.conn0_dbm != -128, tx.conn0_dbm);
+    }
     static mesh::ProbeResult pr;  // static and not const: the address is serialised after this returns
     pr = mesh::probe_result();
     if (pr.id) {
@@ -387,6 +399,8 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       a["scan_window"] = pr.asked.scan_window;
       a["retries"] = pr.asked.retries;
       a["hold_ms"] = pr.asked.hold_ms;
+      a["repeat"] = pr.asked.repeat;
+      a["watch"] = pr.asked.watch;
       o["connected"] = pr.connected;
       o["held"] = pr.held;
       hex_or_null(o["error"], pr.done && pr.error != 0, pr.error);
@@ -394,21 +408,28 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       number_or_null(o["interval"], pr.connected, pr.interval);
       number_or_null(o["latency"], pr.connected, pr.latency);
       number_or_null(o["timeout"], pr.connected, pr.timeout);
-    if (pr.asked.watch && pr.done) {
-      JsonObject w = o["watch"].to<JsonObject>();
-      w["requested"] = pr.requested;
-      w["request_ms"] = pr.request_ms;
-      number_or_null(w["window_ms"], pr.requested, pr.window_ms);
-      static const char *const kStretch[] = {"before", "during", "after"};
-      for (int i = 0; i < 3; i++) {
-        JsonObject st = w[kStretch[i]].to<JsonObject>();
-        st["adverts"] = pr.heard[i];
-        st["ms"] = pr.span_ms[i];
-        number_or_null(st["first_ms"], pr.first_ms[i] >= 0, pr.first_ms[i]);
+      number_or_null(o["tries"], pr.done && !pr.asked.watch, pr.tries);
+      number_or_null(o["links"], pr.done && !pr.asked.watch, pr.links);
+      if (pr.done && !pr.asked.watch) {
+        o["outcomes"] = pr.outcomes;
+      } else {
+        o["outcomes"] = nullptr;
       }
-    } else {
-      o["watch"] = nullptr;
-    }
+      if (pr.asked.watch && pr.done) {
+        JsonObject w = o["watch"].to<JsonObject>();
+        w["requested"] = pr.requested;
+        w["request_ms"] = pr.request_ms;
+        number_or_null(w["window_ms"], pr.requested, pr.window_ms);
+        static const char *const kStretch[] = {"before", "during", "after"};
+        for (int i = 0; i < 3; i++) {
+          JsonObject st = w[kStretch[i]].to<JsonObject>();
+          st["adverts"] = pr.heard[i];
+          st["ms"] = pr.span_ms[i];
+          number_or_null(st["first_ms"], pr.first_ms[i] >= 0, pr.first_ms[i]);
+        }
+      } else {
+        o["watch"] = nullptr;
+      }
     } else {
       link["probe"] = nullptr;
     }
@@ -1293,6 +1314,13 @@ void probe_link() {
     }
     *f.to = static_cast<uint16_t>(v);
   }
+  if (server.hasArg("repeat")) {
+    if (!arg_int("repeat", 1, 50, v)) {
+      reply_json(400, false, nullptr, "repeat 1-50, please");
+      return;
+    }
+    p.repeat = static_cast<uint8_t>(v);
+  }
   if (server.hasArg("watch")) {
     if (!arg_int("watch", 0, 1, v)) {
       reply_json(400, false, nullptr, "watch 0 or 1, please");
@@ -1321,6 +1349,34 @@ void probe_link() {
   logline("web", "probe %u asked for", (unsigned)id);
   snprintf(text, sizeof text, "probe %u: read link.probe in /api/status", (unsigned)id);
   reply_json(202, true, "probing", text);
+}
+
+// Radio settings for testing what linking depends on; any subset, each 0 or 1.
+void set_radio() {
+  if (!same_origin()) return;
+  mesh::Radio r = mesh::radio();
+  struct Flag {
+    const char *name;
+    bool *to;
+  };
+  const Flag flags[] = {{"bt_sleep", &r.bt_sleep}, {"coex_ble", &r.coex_ble}, {"sessions", &r.sessions}};
+  long v;
+  for (const Flag &f : flags) {
+    if (!server.hasArg(f.name)) continue;
+    if (!arg_int(f.name, 0, 1, v)) {
+      char text[48];
+      snprintf(text, sizeof text, "%s 0 or 1, please", f.name);
+      reply_json(400, false, nullptr, text);
+      return;
+    }
+    *f.to = v == 1;
+  }
+  char why[96] = "";
+  if (!mesh::set_radio(r, why, sizeof why)) {
+    reply_json(503, false, nullptr, why);
+    return;
+  }
+  reply_json(200, true, "set", "read link.radio in /api/status");
 }
 
 void reboot() {
@@ -1376,6 +1432,7 @@ void start() {
   });
   route("/api/connect", HTTP_POST, connect_through);
   route("/api/probe", HTTP_POST, probe_link);
+  route("/api/radio", HTTP_POST, set_radio);
   route("/api/survey", HTTP_POST, [] {
     if (!same_origin()) return;
     const String active = server.arg("active");
