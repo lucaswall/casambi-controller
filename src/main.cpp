@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <memory>
+#include <new>
 
 #include "build_info.h"
 #include "casambi_protocol.h"
@@ -107,6 +108,16 @@ static void cloud_failed(const char *why) {
   logerror("cloud", "%s", why);
 }
 
+// Before the reboot: after it only the new revision is at hand, and what left cannot be seen in it.
+static void retract_gone(const JsonDocument &doc) {
+  std::unique_ptr<Network> fresh(new (std::nothrow) Network);
+  if (!fresh) {
+    logerror("cloud", "no memory to compare the networks: entities that left stay in Home Assistant");
+    return;
+  }
+  if (!load_network(doc.as<JsonVariantConst>(), *fresh)) ha_mqtt::retract(*fresh);
+}
+
 // Blocks for a few seconds of HTTPS. A changed network is only ever picked up by a reboot: the
 // mesh task and MQTT hold pointers into the model, and a fresh start re-announces everything.
 static void check_cloud() {
@@ -139,6 +150,7 @@ static void check_cloud() {
       cloud_failed("the new network could not be stored");
       return;
     }
+    retract_gone(doc);
     logline("cloud", "the network changed; rebooting to load it");
     delay(500);
     ESP.restart();
@@ -212,7 +224,7 @@ void setup() {
 
   net::begin(kHostname, WIFI_SSID, WIFI_PASSWORD, OTA_PASSWORD, [] { mesh::pause(); });
   web::begin(kHostname, build_stamp(), &network, {reset_reason, cloud_status, cloud_age_s, refresh_network});
-  ha_mqtt::begin(MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD, build_stamp(), &network);
+  ha_mqtt::begin(MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD, build_stamp(), kHostname, &network);
   start_mesh();
 }
 

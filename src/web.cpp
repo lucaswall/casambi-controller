@@ -5,6 +5,7 @@
 #include <ESPmDNS.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_timer.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -173,7 +174,7 @@ void send_status() {
 
   JsonObject dev = doc["device"].to<JsonObject>();
   dev["build"] = g_build;
-  dev["uptime_s"] = millis() / 1000;
+  dev["uptime_s"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000);  // millis() wraps at 49.7 days
   dev["reset"] = g_hooks.reset_reason();
   dev["heap"] = ESP.getFreeHeap();
   dev["heap_min"] = ESP.getMinFreeHeap();

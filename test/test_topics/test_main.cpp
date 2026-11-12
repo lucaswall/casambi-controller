@@ -13,6 +13,7 @@ void tearDown() {}
 void test_fixed_topics() {
   TEST_ASSERT_EQUAL_STRING("casambi/bridge/availability", kAvailability);
   TEST_ASSERT_EQUAL_STRING("casambi/bridge/link", kLink);
+  TEST_ASSERT_EQUAL_STRING("casambi/bridge/mesh", kMesh);
   TEST_ASSERT_EQUAL_STRING("casambi/bridge/state", kBridgeState);
   TEST_ASSERT_EQUAL_STRING("casambi/light/+/set", kLightSetFilter);
   TEST_ASSERT_EQUAL_STRING("casambi/scene/+/set", kSceneSetFilter);

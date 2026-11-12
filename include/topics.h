@@ -12,6 +12,7 @@ namespace casambi::topics {
 
 constexpr const char *kAvailability = "casambi/bridge/availability";  // the board, by last will
 constexpr const char *kLink = "casambi/bridge/link";                  // the mesh session
+constexpr const char *kMesh = "casambi/bridge/mesh";                  // availability: the session, held 15 s
 constexpr const char *kBridgeState = "casambi/bridge/state";
 constexpr const char *kLightSetFilter = "casambi/light/+/set";
 constexpr const char *kSceneSetFilter = "casambi/scene/+/set";
