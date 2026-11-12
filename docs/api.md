@@ -110,6 +110,7 @@ build's ELF.
 | `POST /api/connect` | `via=<unit id>` heard as a node, or `via=network` |
 | `POST /api/survey` | optional `active=1`: listen for every advertiser (6 s between sessions, 10 s beside one); read `heard[]` after. Active, it sends each a scan request and counts the answers (below) |
 | `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation). A TLS session needs heap that Bluetooth holds: when there is not enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board too |
+| `POST /api/probe` | `via=<unit id>\|network` or `address=` (with `type=public\|random`), and optional connection parameters (below) |
 | `POST /api/reboot` | none (below) |
 
 Parameters go in the query string. Light, group and scene commands reply
@@ -134,6 +135,18 @@ it hears the board. Units heard loudly that never answer, while other devices do
 it, and a connection request then fails the same way (`0x23e`, "the connection was never
 established"). All of them are `null` until an active survey
 has run, and again after a passive one.
+
+### Does a link form?
+
+`POST /api/probe` dials one address, notes whether the link formed and whether it held for
+`hold_ms` (3000), and hangs up. Nothing is read or written over the link, so no light changes. It
+runs at once while the link is down, after the session otherwise. Every parameter is optional and
+in Bluetooth's own units: `interval_min` and `interval_max` (1.25 ms; this firmware asks 24-32),
+`latency` (0), `timeout` (10 ms; 400), `scan_interval` and `scan_window` (0.625 ms; 16/16), and
+`retries`, NimBLE's own redials after a `0x3e` (0). `link.probe` in `/api/status` carries the
+result, with the interval, latency and timeout the link settled on, and the log says it in a line.
+A probe that links where the session's dial does not points at the parameters; one that fails
+the same way points elsewhere. One waits at a time: a second answers 409.
 
 ### Did the light change?
 

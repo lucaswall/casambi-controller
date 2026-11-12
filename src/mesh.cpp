@@ -39,6 +39,7 @@ constexpr uint32_t kSurveyMs = 10000;
 constexpr uint16_t kSurveyIntervalMs = 300;
 constexpr uint16_t kSurveyWindowMs = 30;
 constexpr uint32_t kConnectTimeoutMs = 8000;
+constexpr uint8_t kConnectRetries = 2;  // NimBLE's own redials after a 0x3e, its default
 // Each handshake step. casambi-bt allows 15 s; a healthy gateway answers in well under one.
 constexpr uint32_t kStepTimeoutMs = 10000;
 // What the controller asks for, in the units the controller speaks (1.25 ms, 1.25 ms, events,
@@ -94,6 +95,8 @@ std::atomic<uint32_t> g_loop_beat{0};
 std::atomic<bool> g_reconnect{false};
 std::atomic<bool> g_survey{false};
 std::atomic<bool> g_survey_active{false};
+std::atomic<bool> g_probe_waiting{false};
+ProbeResult g_probe;  // under g_stats_lock
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
 std::atomic<int> g_disconnect_reason{0};
@@ -460,7 +463,7 @@ void absorb_commands() {
 // Waits, keeping the heartbeat, the command queue and the stop requests alive.
 void idle(uint32_t ms) {
   const uint32_t start = millis();
-  while (!elapsed(millis(), start, ms) && !g_pause && !g_reconnect) {
+  while (!elapsed(millis(), start, ms) && !g_pause && !g_reconnect && !g_probe_waiting) {
     beat();
     absorb_commands();
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -517,23 +520,37 @@ void ask_for_answers(NimBLEScan *s, bool active) {
   for (AdvSlot &a : g_adv) a.scan_responses = 0;
 }
 
+// Only a connectable advertisement must answer a scan request; the rest are counted apart.
 void log_answers() {
   if (!g_survey_asks) return;
   g_survey_asks = false;
-  uint8_t heard = 0, answered = 0;
+  uint8_t connectable = 0, answered = 0, others = 0;
   uint32_t units, other;
+  char who[160] = "";
+  size_t at = 0;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     for (const AdvSlot &a : g_adv) {
       if (!a.used) continue;
-      heard++;
-      if (a.scan_responses) answered++;
+      if (!a.connectable) {
+        others++;
+        continue;
+      }
+      connectable++;
+      if (!a.scan_responses) continue;
+      answered++;
+      if (at < sizeof who) {
+        const int n = a.network ? snprintf(who + at, sizeof who - at, " network(%d dBm)", a.rssi)
+                                : snprintf(who + at, sizeof who - at, " %d(%d dBm)", a.unit, a.rssi);
+        if (n > 0) at += static_cast<size_t>(n);
+      }
     }
     units = g_stats.scan_responses_units;
     other = g_stats.scan_responses_other;
   }
-  logline("mesh", "scan requests: %u of %u network advertisers answered (%u answers); other devices %u answers",
-          answered, heard, (unsigned)units, (unsigned)other);
+  logline("mesh", "scan requests: %u of %u connectable network advertisers answered (%u answers; %u not connectable); "
+          "other devices %u answers", answered, connectable, (unsigned)units, others, (unsigned)other);
+  if (answered) logline("mesh", "answered:%s", who);
 }
 
 // The callback that learns it runs on the host task, under the lock: logged from here.
@@ -1594,6 +1611,72 @@ void after_nodes(const Attempt &a) {
   if (o.fell_back) logline("mesh", "%u node attempts failed: back to the network address", kFallbackAfter);
 }
 
+void run_probe() {
+  Probe p;
+  uint32_t id;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    p = g_probe.asked;
+    id = g_probe.id;
+    g_probe.running = true;
+  }
+  set_phase(Phase::Connecting);
+  ble_addr_t raw{};
+  raw.type = p.type;
+  memcpy(raw.val, p.addr, 6);
+  const NimBLEAddress target(raw);
+  char address[18];
+  format_address(p.addr, address);
+  g_link_lost = false;
+  g_disconnect_reason = 0;
+  g_client->setConnectRetries(p.retries);
+  g_client->setConnectionParams(p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window);
+  const uint32_t start = millis();
+  const bool connected = g_client->connect(target, true, false, false);
+  const uint32_t ms = millis() - start;
+  ProbeResult r{};
+  r.id = id;
+  r.done = true;
+  r.asked = p;
+  memcpy(r.address, address, sizeof address);
+  r.connected = connected;
+  r.ms = ms;
+  if (connected) {
+    const NimBLEConnInfo info = g_client->getConnInfo();
+    r.interval = info.getConnInterval();
+    r.latency = info.getConnLatency();
+    r.timeout = info.getConnTimeout();
+    const uint32_t at = millis();
+    while (!elapsed(millis(), at, p.hold_ms) && g_client->isConnected() && !g_pause) {
+      beat();
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    r.held = g_client->isConnected();
+    if (!r.held) r.error = g_disconnect_reason;
+  } else {
+    r.error = g_client->getLastError();
+  }
+  hang_up();
+  g_client->setConnectRetries(kConnectRetries);
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_probe = r;
+  }
+  g_probe_waiting = false;
+  if (!connected) {
+    logline("mesh", "probe %u: %s type %u, interval %u-%u, timeout %u, scan %u/%u, %u redials: no link (0x%x) after %ums: %s",
+            (unsigned)id, address, p.type, p.interval_min, p.interval_max, p.timeout, p.scan_interval, p.scan_window,
+            p.retries, r.error, (unsigned)ms, error_name(r.error));
+  } else if (r.held) {
+    logline("mesh", "probe %u: %s linked in %ums at %u.%02u ms, latency %u, timeout %u ms; held %u ms", (unsigned)id,
+            address, (unsigned)ms, r.interval * 125 / 100, r.interval * 125 % 100, r.latency, r.timeout * 10u,
+            p.hold_ms);
+  } else {
+    logline("mesh", "probe %u: %s linked in %ums at %u.%02u ms, then dropped (0x%x): %s", (unsigned)id, address,
+            (unsigned)ms, r.interval * 125 / 100, r.interval * 125 % 100, r.error, error_name(r.error));
+  }
+}
+
 void task(void *) {
   for (;;) {
     beat();
@@ -1601,6 +1684,10 @@ void task(void *) {
       hang_up();
       set_phase(Phase::Paused);  // after: paused means the radio is released
       vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    if (g_probe_waiting) {
+      run_probe();
       continue;
     }
     g_reconnect = false;
@@ -1746,6 +1833,47 @@ void reconnect() { g_reconnect = true; }
 void survey(bool active) {
   g_survey_active = active;
   g_survey = true;
+}
+
+Probe probe_defaults() {
+  Probe p{};
+  p.interval_min = kIntervalMin;
+  p.interval_max = kIntervalMax;
+  p.latency = kLatency;
+  p.timeout = kSupervision;
+  p.scan_interval = 16;  // NimBLEClient's own
+  p.scan_window = 16;
+  p.retries = 0;
+  p.hold_ms = 3000;
+  return p;
+}
+
+bool advert_address(int16_t unit, uint8_t addr[6], uint8_t &type) {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  for (const AdvSlot &a : g_adv) {
+    if (!a.used || (unit < 0 ? !a.network : (a.network || a.unit != unit))) continue;
+    memcpy(addr, a.addr, 6);
+    type = a.addr_type;
+    return true;
+  }
+  return false;
+}
+
+bool probe(const Probe &p, uint32_t &id) {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  if (g_probe_waiting) return false;
+  static uint32_t next = 0;
+  g_probe = ProbeResult{};
+  g_probe.id = id = ++next;
+  g_probe.asked = p;
+  format_address(p.addr, g_probe.address);
+  g_probe_waiting = true;
+  return true;
+}
+
+ProbeResult probe_result() {
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  return g_probe;
 }
 
 bool connect_via(int16_t unit) {

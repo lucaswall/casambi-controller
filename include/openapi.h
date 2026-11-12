@@ -90,7 +90,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
   "/api/status": {
    "get": {
     "summary": "Live state: the link (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), what the radio hears, the network, every light, group and scene, and the device",
-    "description": "Top-level objects: link, heard[], network, lights[], groups[], scenes[], device. Numbers that do not exist yet are null, not 0: heard[].scan_responses and link.scan_responses_* are null unless the last survey was active (link.active_survey). link.phase is one of idle, scanning, connecting, handshake, reading the state burst, ready, waiting to retry, paused; commands go out only in ready (link.ready).",
+    "description": "Top-level objects: link, heard[], network, lights[], groups[], scenes[], device. Numbers that do not exist yet are null, not 0: heard[].scan_responses and link.scan_responses_* are null unless the last survey was active (link.active_survey). link.probe is the last POST /api/probe: state waiting, running or done; connected, held, error (hex, the connect error or the drop reason), ms, and the interval, latency and timeout the link settled on in Bluetooth units; null before the first. link.phase is one of idle, scanning, connecting, handshake, reading the state burst, ready, waiting to retry, paused; commands go out only in ready (link.ready).",
     "responses": {
      "200": {
       "description": "Status",
@@ -586,6 +586,171 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "403": {
       "$ref": "#/components/responses/CrossOrigin"
+     }
+    }
+   }
+  },
+  "/api/probe": {
+   "post": {
+    "summary": "Link-layer test: dial one address with the given connection parameters, note whether the link formed and held, then hang up. Nothing is read or written over the link and no light changes. Runs between sessions, at once while the link is down; read link.probe in /api/status, and the log",
+    "parameters": [
+     {
+      "name": "via",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "A unit id heard advertising (heard[].unit), or network: dial the address it was last heard from. Or give address="
+     },
+     {
+      "name": "address",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "pattern": "^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$"
+      },
+      "description": "Any Bluetooth address, most significant byte first"
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "public",
+        "random"
+       ]
+      },
+      "description": "The address type, with address=; public when left out"
+     },
+     {
+      "name": "interval_min",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 6,
+       "maximum": 3200
+      },
+      "description": "Connection interval, 1.25 ms units; this firmware asks 24"
+     },
+     {
+      "name": "interval_max",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 6,
+       "maximum": 3200
+      },
+      "description": "Connection interval, 1.25 ms units; this firmware asks 32"
+     },
+     {
+      "name": "latency",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 499
+      },
+      "description": "Peripheral latency, in connection events; this firmware asks 0"
+     },
+     {
+      "name": "timeout",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 10,
+       "maximum": 3200
+      },
+      "description": "Supervision timeout, 10 ms units; this firmware asks 400. Must exceed (1 + latency) x interval_max / 4"
+     },
+     {
+      "name": "scan_interval",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 4,
+       "maximum": 16384
+      },
+      "description": "Initiator scan interval, 0.625 ms units; 16 by default"
+     },
+     {
+      "name": "scan_window",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 4,
+       "maximum": 16384
+      },
+      "description": "Initiator scan window, 0.625 ms units, at most scan_interval; 16 by default"
+     },
+     {
+      "name": "retries",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 7
+      },
+      "description": "NimBLE's own redials after a 0x3e; 0 by default"
+     },
+     {
+      "name": "hold_ms",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 30000
+      },
+      "description": "How long to keep the link before hanging up; 3000 by default"
+     }
+    ],
+    "responses": {
+     "202": {
+      "description": "Waiting to run",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Reply"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
+     },
+     "404": {
+      "description": "via names a unit not heard",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "A probe is already waiting",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     }
    }

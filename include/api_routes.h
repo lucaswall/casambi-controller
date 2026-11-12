@@ -27,7 +27,8 @@ inline constexpr ApiRoute kApiRoutes[] = {
     {"POST", "/api/scene", "recall a scene: id"},
     {"POST", "/api/reconnect", "end the Bluetooth session and start over"},
     {"POST", "/api/connect", "dial a unit's own address once: via=<unit id>|network"},
-    {"POST", "/api/survey", "listen for every advertiser for a few seconds"},
+    {"POST", "/api/survey", "listen for every advertiser for a few seconds; active=1 counts scan responses"},
+    {"POST", "/api/probe", "link-layer test: dial an address with given parameters, then hang up"},
     {"POST", "/api/refresh", "fetch the network from the Casambi cloud"},
     {"POST", "/api/reboot", "reboot, ending the Bluetooth session cleanly first"},
 };

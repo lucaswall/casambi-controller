@@ -105,6 +105,39 @@ struct Advertiser {
 
 constexpr uint8_t kMaxAdvertisers = 32;  // a house's worth of units and the network
 
+// A link-layer test: dial one address with the given parameters, note whether the link formed and
+// whether it held, and hang up. Nothing is read or written over it. Units as Bluetooth has them:
+// intervals 1.25 ms, timeout 10 ms, scan interval and window 0.625 ms.
+struct Probe {
+  uint8_t addr[6];  // least significant byte first, as NimBLE holds it
+  uint8_t type;     // 0 public, 1 random
+  uint16_t interval_min, interval_max, latency, timeout;
+  uint16_t scan_interval, scan_window;
+  uint8_t retries;  // NimBLE's own redials after a 0x3e, 0-7
+  uint16_t hold_ms;  // how long to keep the link before hanging up
+};
+
+struct ProbeResult {
+  uint32_t id;  // 0: none asked for since boot
+  bool running;
+  bool done;
+  Probe asked;
+  char address[18];
+  bool connected;
+  bool held;  // still connected after hold_ms
+  int error;  // NimBLE's last error when it did not connect, else the disconnect reason if it dropped
+  uint32_t ms;  // the connect call
+  uint16_t interval, latency, timeout;  // what the link settled on, in Bluetooth units
+};
+
+// The address and type a unit (-1: the network) was last heard advertising from. False: not heard.
+bool advert_address(int16_t unit, uint8_t addr[6], uint8_t &type);
+// Taken between attempts, or at once while idle or backing off: a session in progress runs to its
+// end first. False: one is already waiting. id: what probe_result() will carry.
+bool probe(const Probe &p, uint32_t &id);
+ProbeResult probe_result();
+Probe probe_defaults();  // this firmware's own connection parameters
+
 // address: the network's Bluetooth address. The network must be loaded and must outlive the task.
 void begin(Network *network, const uint8_t address[6]);
 bool started();

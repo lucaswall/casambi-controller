@@ -90,10 +90,12 @@ constexpr size_t kChunkBody = 1400;   // about one TCP segment
 constexpr uint32_t kStreamMs = 30000;  // a whole reply, however slowly the client reads
 
 // A response body streamed a segment at a time, as chunks from HTTP/1.1 on: nothing is built whole,
-// so no reply needs one large free block, which TLS also wants. A short write closes the client:
-// one that stopped reading then costs one write's timeout, not one per chunk. WebServer ends the
-// chunked body itself once the handler returns. One at a time, on the loop task: the buffer is
-// static rather than on the loop's 8 KB stack.
+// so no reply needs one large free block, which TLS also wants. NetworkClient::write gives up after
+// ten EAGAINs in a row, which lwIP returns at once while it has no buffer to queue into (a low heap
+// beside Bluetooth): the rest of a short write is sent again after a pause, until the reply's
+// deadline. A client that dropped or stopped reading ends the reply. WebServer ends the chunked body
+// itself once the handler returns. One at a time, on the loop task: the buffer is static rather
+// than on the loop's 8 KB stack.
 class Chunked : public Print {
  public:
   explicit Chunked(const char *type) : framed_(server.version() != "HTTP/1.0"), started_(millis()) {
@@ -135,11 +137,18 @@ class Chunked : public Print {
     used_ = 0;
     NetworkClient client = server.client();
     // A client draining a trickle would hold the loop task, and with it MQTT and the watchdog.
-    if (!elapsed(millis(), started_, kStreamMs) && client.write(start, len) == len) return true;
+    size_t sent = 0;
+    while (!elapsed(millis(), started_, kStreamMs) && client.connected()) {
+      sent += client.write(start + sent, len - sent);
+      if (sent == len) return true;
+      delay(kRetryMs);
+    }
     client.stop();
     dead_ = true;
     return false;
   }
+
+  static constexpr uint32_t kRetryMs = 20;
 
   static char buf_[kChunkHead + kChunkBody + 2];
   size_t used_ = 0;
@@ -347,6 +356,32 @@ __attribute__((noinline)) void build_status(JsonDocument &doc) {
   }
   link["surveying"] = s.surveying;
   link["active_survey"] = s.active_survey;
+  const mesh::ProbeResult pr = mesh::probe_result();
+  if (pr.id) {
+    JsonObject o = link["probe"].to<JsonObject>();
+    o["id"] = pr.id;
+    o["state"] = pr.done ? "done" : pr.running ? "running" : "waiting";
+    o["address"] = pr.address;
+    o["type"] = pr.asked.type ? "random" : "public";
+    JsonObject a = o["asked"].to<JsonObject>();
+    a["interval_min"] = pr.asked.interval_min;
+    a["interval_max"] = pr.asked.interval_max;
+    a["latency"] = pr.asked.latency;
+    a["timeout"] = pr.asked.timeout;
+    a["scan_interval"] = pr.asked.scan_interval;
+    a["scan_window"] = pr.asked.scan_window;
+    a["retries"] = pr.asked.retries;
+    a["hold_ms"] = pr.asked.hold_ms;
+    o["connected"] = pr.connected;
+    o["held"] = pr.held;
+    hex_or_null(o["error"], pr.done && pr.error != 0, pr.error);
+    number_or_null(o["ms"], pr.done, pr.ms);
+    number_or_null(o["interval"], pr.connected, pr.interval);
+    number_or_null(o["latency"], pr.connected, pr.latency);
+    number_or_null(o["timeout"], pr.connected, pr.timeout);
+  } else {
+    link["probe"] = nullptr;
+  }
   number_or_null(link["scan_responses_units"], s.active_survey, s.scan_responses_units);
   number_or_null(link["scan_responses_other"], s.active_survey, s.scan_responses_other);
   link["pending"] = s.pending;
@@ -1114,6 +1149,82 @@ void connect_through() {
   reply_json(202, true, "connecting", text);
 }
 
+// As NimBLE prints it, most significant byte first; held least significant first.
+bool parse_address(const String &text, uint8_t out[6]) {
+  unsigned b[6];
+  char tail;
+  if (text.length() != 17 || sscanf(text.c_str(), "%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
+                                    &tail) != 6) {
+    return false;
+  }
+  for (int i = 0; i < 6; i++) out[5 - i] = static_cast<uint8_t>(b[i]);
+  return true;
+}
+
+void probe_link() {
+  if (!same_origin()) return;
+  mesh::Probe p = mesh::probe_defaults();
+  char text[96];
+  if (server.hasArg("address")) {
+    const String type = server.arg("type");
+    if (!parse_address(server.arg("address"), p.addr) || (type.length() && type != "public" && type != "random")) {
+      reply_json(400, false, nullptr, "address aa:bb:cc:dd:ee:ff and type public or random, please");
+      return;
+    }
+    p.type = type == "random" ? 1 : 0;
+  } else {
+    long unit = -1;
+    if (server.arg("via") != "network" && !arg_int("via", 0, 255, unit)) {
+      reply_json(400, false, nullptr, "via=<unit id>|network or address=, please");
+      return;
+    }
+    if (!mesh::advert_address(static_cast<int16_t>(unit), p.addr, p.type)) {
+      reply_json(404, false, nullptr, unit < 0 ? "the network address has not been heard" : "that unit has not been heard");
+      return;
+    }
+  }
+  struct Field {
+    const char *name;
+    long lo, hi;
+    uint16_t *to;
+  };
+  const Field fields[] = {{"interval_min", 6, 3200, &p.interval_min}, {"interval_max", 6, 3200, &p.interval_max},
+                          {"latency", 0, 499, &p.latency},             {"timeout", 10, 3200, &p.timeout},
+                          {"scan_interval", 4, 16384, &p.scan_interval}, {"scan_window", 4, 16384, &p.scan_window},
+                          {"hold_ms", 0, 30000, &p.hold_ms}};
+  long v;
+  for (const Field &f : fields) {
+    if (!server.hasArg(f.name)) continue;
+    if (!arg_int(f.name, f.lo, f.hi, v)) {
+      snprintf(text, sizeof text, "%s %ld-%ld, please", f.name, f.lo, f.hi);
+      reply_json(400, false, nullptr, text);
+      return;
+    }
+    *f.to = static_cast<uint16_t>(v);
+  }
+  if (server.hasArg("retries")) {
+    if (!arg_int("retries", 0, 7, v)) {
+      reply_json(400, false, nullptr, "retries 0-7, please");
+      return;
+    }
+    p.retries = static_cast<uint8_t>(v);
+  }
+  // Bluetooth's own rules: the timeout must outlast two intervals stretched by the latency.
+  if (p.interval_min > p.interval_max || p.scan_window > p.scan_interval ||
+      4ul * p.timeout <= (1ul + p.latency) * p.interval_max) {
+    reply_json(400, false, nullptr, "interval_min <= interval_max, scan_window <= scan_interval, timeout x 4 > (1 + latency) x interval_max");
+    return;
+  }
+  uint32_t id;
+  if (!mesh::probe(p, id)) {
+    reply_json(409, false, nullptr, "a probe is already waiting");
+    return;
+  }
+  logline("web", "probe %u asked for", (unsigned)id);
+  snprintf(text, sizeof text, "probe %u: read link.probe in /api/status", (unsigned)id);
+  reply_json(202, true, "probing", text);
+}
+
 void reboot() {
   if (!same_origin()) return;
   logline("web", "reboot asked for");
@@ -1166,6 +1277,7 @@ void start() {
     reply_json(202, true, "reconnecting", "reconnecting");
   });
   route("/api/connect", HTTP_POST, connect_through);
+  route("/api/probe", HTTP_POST, probe_link);
   route("/api/survey", HTTP_POST, [] {
     if (!same_origin()) return;
     const String active = server.arg("active");
