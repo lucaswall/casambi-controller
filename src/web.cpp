@@ -110,6 +110,12 @@ void send_status() {
   link["ready"] = s.phase == mesh::Phase::Ready;
   link["gateway_unit"] = s.gateway_unit;
   link["gateway_name"] = unit_name(s.gateway_unit);
+  link["via"] = s.via_unit == kNoUnit ? nullptr : s.via_address;
+  link["via_unit"] = s.via_unit;
+  link["via_name"] = unit_name(s.via_unit);
+  link["via_reason"] = s.via_unit == kNoUnit ? nullptr : s.via_reason;
+  number_or_null(link["via_advert_rssi"], s.via_advert_rssi != 0, s.via_advert_rssi);
+  link["node_failures"] = s.node_failures;
   if (s.auth_bytes >= 0) {
     JsonObject auth = link["auth"].to<JsonObject>();
     number_or_null(auth["code"], s.auth_code >= 0, s.auth_code);
@@ -175,10 +181,16 @@ void send_status() {
     a["connectable"] = adv[i].connectable;
     a["unit"] = adv[i].unit;
     a["name"] = unit_name(adv[i].unit);
+    a["len"] = adv[i].len;
+    a["protocol"] = adv[i].protocol;
+    a["candidate"] = adv[i].candidate;
+    number_or_null(a["cooling_s"], adv[i].cooling_ms != 0, (adv[i].cooling_ms + 999) / 1000);
+    a["distrusted"] = adv[i].distrusted;
     a["age_s"] = adv[i].age_ms / 1000;
   }
 
   JsonObject net = doc["network"].to<JsonObject>();
+  net["id_is_address"] = s.id_is_address;
   net["name"] = g_network->name;
   net["revision"] = g_network->revision;
   net["protocol"] = g_network->protocol;
@@ -379,6 +391,25 @@ void scene() {
   queued(mesh::submit(c));
 }
 
+void connect_through() {
+  if (!same_origin()) return;
+  long unit = -1;
+  if (server.arg("via") != "network" && !arg_int("via", 0, 255, unit)) {
+    reply(400, "via 0-255 or network, please\n");
+    return;
+  }
+  char what[24] = "the network address", text[80];
+  if (unit >= 0) snprintf(what, sizeof what, "unit %ld", unit);
+  if (!mesh::connect_via(static_cast<int16_t>(unit))) {
+    snprintf(text, sizeof text, "%s %s\n", what, unit < 0 ? "has not been heard" : "is not heard as a node of this network");
+    reply(404, text);
+    return;
+  }
+  logline("web", "connecting via %s asked for", what);
+  snprintf(text, sizeof text, "connecting via %s\n", what);
+  reply(202, text);
+}
+
 void start() {
   server.collectHeaders(kCollected, sizeof kCollected / sizeof kCollected[0]);
   server.addMiddleware(host_is_ours);
@@ -398,6 +429,7 @@ void start() {
     mesh::reconnect();
     reply(202, "reconnecting\n");
   });
+  server.on("/api/connect", HTTP_POST, connect_through);
   server.on("/api/survey", HTTP_POST, [] {
     if (!same_origin()) return;
     mesh::survey();

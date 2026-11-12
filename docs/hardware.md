@@ -17,14 +17,29 @@ wire their LED to another pin show nothing; the page and the log are unaffected.
 
 **Among the lights, not where the network cable is.** The point of this board is a short radio
 path: Casambi units are low-power, and every wall between the controller and the unit it connects
-through costs link margin. The page's "Heard on the radio" lists every unit the board hears, how
-strongly, how long ago and whether it accepts connections. The figure to place the board by is
-the **settled** link RSSI in the Mesh link card's signal row: the session's own signal, read once
-the units have reported after authentication, which should be better than -80 dBm. The first
-scan after boot listens for its full six seconds to fill the list. After that the board scans
-only to reconnect, so the list ages; press **Listen** to hear everything again. During a session
-that is a ten-second scan at a tenth of the radio's time beside the live link; the unit holding
-the session is not heard then, and the link figures in the Mesh link card are the ones to read.
+through costs link margin. The board connects through the strongest light it hears, by that unit's
+own address, rather than through whichever unit holds the network address at the moment, and goes
+back to the network address by itself when units' own addresses fail (the rules are under "The
+network" in `docs/protocol.md`). Mains-powered lights are the candidates; a battery switch never
+is.
+
+The page's "Heard on the radio" lists every unit the board hears, how strongly (smoothed), how long
+ago, whether it accepts connections, its advertisement's length and protocol, and whether it is a
+candidate, cooling down after a failure or not trusted. The Mesh link card's **via** row names the
+address the session went through and why it was chosen; the **serving unit** row is the unit that
+answered. The figure to place the board by is the **settled** link RSSI in the signal row: the
+session's own signal, read once the units have reported after authentication, which should be
+better than -80 dBm. The first scan after boot listens for its full six seconds to fill the list.
+After that the board scans only to choose a target, two seconds at least, so the list ages; press
+**Listen** to hear everything again. During a session that is a ten-second scan at a tenth of the
+radio's time beside the live link; the unit holding the session is not heard then, and the link
+figures in the Mesh link card are the ones to read.
+
+**Connect via** on a unit's row, or on the network's, ends the session and dials that address once,
+whatever the signal or a cool-down says; the next choice is the board's own again. It shows only on
+rows that can be dialled: the network's, and units' own advertisements of 23 bytes or more at
+protocol 10 or above. Through two of them back to back, the state burst line in the log (units
+reported, and online) and the settled RSSI compare the two paths.
 
 The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signal where it sits
 matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh
@@ -42,7 +57,8 @@ a radio TX power option, its highest setting is the one for a marginal link.
 | Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
 | Gateway parameter requests | accepted, keeping 4 s at least | the gateway's interval and latency, and the longer timeout of the two; the page counts them and shows the last |
 | ATT MTU | 247 | whole unit-state packets in one notification |
-| RSSI gate | -85 dBm, read after the state burst, 2 s after authentication at the earliest | the network address lands on whichever unit answers first, so a weaker link is hung up and dialled again, at most twice, keeping the last draw. Never while commands are held, and only within 8 s of a drop, so a reconnect stays inside Home Assistant's 15 s hold (akumap/esp32-casambi, on ESP32 hardware) |
+| RSSI gate | -85 dBm, read after the state burst, 2 s after authentication at the earliest | the network address lands on whichever unit answers first, so a weaker link is hung up and dialled again, at most twice, keeping the last draw; through a unit's own address that unit cools down and the next choice is made. Never while commands are held, and only within 8 s of a drop, so a reconnect stays inside Home Assistant's 15 s hold (akumap/esp32-casambi, on ESP32 hardware) |
+| Unit choice | strongest light, 6 dB over the network address or the last lasting target to move; a 5-minute cool-down after a failure the unit caused; the network address after two failures in a row | `docs/protocol.md`, "The network" |
 
 The interval and timeout on the page are read back from the link every 10 s, and the log notes
 each change.
@@ -80,9 +96,11 @@ serial console first.
 
 A Casambi network accepts several clients (the app, a cloud gateway), but whether one unit accepts
 two Bluetooth connections at once is not known. Anything else holding a session with the same
-network may compete with this board for the unit serving the network address: the app open on a
-phone, a device the app set up as the network's gateway, or the Home Assistant casambi_bt
-integration on another host.
+network holds one unit: the app open on a phone, a device the app set up as the network's gateway,
+or the Home Assistant casambi_bt integration on another host, which connects to the network address
+only. The board connecting through a unit's own address is not known to keep it off that unit: the
+strongest light here may be the one the other client holds. A unit that refuses the board fails the
+attempt and cools down, and the board moves to the next one.
 
 On a first test beside casambi_bt, watch the board's first sessions. If it cannot connect, or its
 sessions end within seconds of becoming ready, disable that integration's entry in Home Assistant

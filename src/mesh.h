@@ -35,6 +35,12 @@ struct Stats {
   int32_t settled_rssi;     // the link's after the last state burst, 0 unmeasured: the placement figure
   uint32_t rolls;           // links the RSSI gate hung up before ready
   int32_t gateway_unit = -1;  // the unit serving the session, from the handshake; -1 unknown
+  int16_t via_unit = -2;      // the attempt's target: a unit's own address, -1 the network's, -2 none
+  char via_address[18];
+  char via_reason[64];
+  int8_t via_advert_rssi;     // its advertisement's when chosen, 0 unheard
+  uint8_t node_failures;      // failed attempts through units' own addresses in a row
+  bool id_is_address = true;  // the network's short advertisement carries its address as its id
   int16_t auth_bytes = -1;    // the authentication answer's length, -1 until one is read
   int16_t auth_code = -1;     // its first byte, -1 until one is read
   int16_t auth_role = -1;     // its second byte after 05, read as the key's role; -1 unknown
@@ -58,16 +64,21 @@ struct Stats {
   bool surveying;              // a survey scan is running inside the session
   uint8_t pending;
   uint32_t pending_dropped;  // expired, or pushed out by newer ones
-  char last_failure[160];  // the longest, a drop with its reason and the key-exchange form, is 130
+  char last_failure[192];  // the longest, a drop with its reason, target and key-exchange form, is 158
   char last_disconnect[112];
 };
 
 struct Advertiser {
   char address[18];
-  int8_t rssi;
+  int8_t rssi;   // smoothed
   int16_t unit;  // -1: the network's payload, or no Casambi payload heard from the network's address
+  uint8_t len;   // its manufacturer data after the company id
+  uint8_t protocol;
   bool network;  // at the network's own address
   bool connectable;
+  bool candidate;  // the next choice may dial it
+  bool distrusted;
+  uint32_t cooling_ms;  // left of its cool-down, 0 none
   uint32_t age_ms;
 };
 
@@ -80,6 +91,9 @@ bool started();
 bool submit(const Command &c);  // from any task; held while the link is down. False: dropped
 void reconnect();               // drop the session and start over
 void survey();                  // listen for every advertiser: in a session, or on the next attempt
+// The next attempt dials this unit's own address (-1: the network address), once. False when it
+// is not heard as one.
+bool connect_via(int16_t unit);
 void pause();                   // stop using the radio for good: OTA is about to reboot
 // The stored key was refused twice in a row: the cloud may have new keys. Clears what it returns.
 bool take_refresh_request();

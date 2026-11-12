@@ -187,25 +187,41 @@ inline bool is_network_address(const uint8_t radio[6], const uint8_t network[6])
 }
 
 // What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
-// radio delivers it). The network's own advertiser carries the network address straight after
-// the company id; each unit also advertises under its own address, with the network address
-// 12 bytes in and its unit id right after. Field meanings beyond those are unknown. Other devices
-// can repeat the network's payload (a TV did, casambi-bt-hass#53), so the board picks the network
-// by its address, as casambi-bt does, not by this. `unit` is the id a unit's advertisement names,
-// -1 for the network's own.
-inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network[6], int16_t &unit) {
-  if (len < 2 || md[0] != (kManufacturerId & 0xFF) || md[1] != (kManufacturerId >> 8)) return false;
+// radio delivers it), as the official app reads it (rankjie fork's select_gateway): the short form
+// starts with the network id; a unit's own carries it 12 bytes in, then its unit id and
+// flags:3 | protocol:5. Other devices can repeat the short form (a TV did, casambi-bt-hass#53).
+struct AdvertInfo {
+  int16_t unit;      // -1: the short form
+  uint8_t len;       // after the company id
+  uint8_t protocol;  // 0 when absent
+};
+
+inline bool is_casambi(const uint8_t *md, size_t len) {
+  return len >= 2 && md[0] == (kManufacturerId & 0xFF) && md[1] == (kManufacturerId >> 8);
+}
+
+inline bool parse_advert(const uint8_t *md, size_t len, const uint8_t network_id[6], AdvertInfo &out) {
+  if (!is_casambi(md, len)) return false;
   const uint8_t *p = md + 2;
   const size_t n = len - 2;
-  if (n >= 6 && memcmp(p, network, 6) == 0) {
-    unit = -1;
+  const uint8_t length = static_cast<uint8_t>(n > 255 ? 255 : n);
+  if (n >= 19 && memcmp(p + 12, network_id, 6) == 0) {
+    out = {p[18], length, static_cast<uint8_t>(n >= 20 ? p[19] & 0x1F : 0)};
     return true;
   }
-  if (n >= 19 && memcmp(p + 12, network, 6) == 0) {
-    unit = p[18];
+  if (n >= 6 && memcmp(p, network_id, 6) == 0) {
+    out = {-1, length, 0};
     return true;
   }
   return false;
+}
+
+// The official app takes the network id from the network address's own short advert, 7..21 bytes,
+// not from the address (rankjie fork's select_gateway).
+inline bool network_id_from(const uint8_t *md, size_t len, uint8_t id[6]) {
+  if (!is_casambi(md, len) || len - 2 < 7 || len - 2 > 21) return false;
+  memcpy(id, md + 2, 6);
+  return true;
 }
 
 struct UnitReport {

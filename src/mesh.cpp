@@ -24,6 +24,7 @@ namespace {
 
 // The network advertises several times a second; six seconds finds it through interference.
 constexpr uint32_t kScanMs = 6000;
+constexpr uint32_t kChooseScanMs = 2000;  // long enough for each unit to report twice
 constexpr uint16_t kScanIntervalMs = 100;
 constexpr uint16_t kScanWindowMs = 50;  // half the time: WiFi shares the radio
 // Asked for during a session: a tenth of the radio's time, so the live link keeps its packets.
@@ -82,7 +83,6 @@ std::atomic<bool> g_reconnect{false};
 std::atomic<bool> g_survey{false};
 std::atomic<bool> g_pause{false};
 std::atomic<bool> g_link_lost{false};
-std::atomic<bool> g_target_seen{false};
 std::atomic<int> g_disconnect_reason{0};
 std::atomic<uint32_t> g_rx_overflow{0};
 std::atomic<bool> g_ready{false};
@@ -92,11 +92,14 @@ QueueHandle_t g_rx = nullptr;
 QueueHandle_t g_cmd = nullptr;
 TaskHandle_t g_task = nullptr;
 
-std::mutex g_stats_lock;  // g_stats, g_adv, g_target
+// g_stats, g_adv, g_net_id, g_id_news and g_nodes. NimBLE host-task callbacks take it, so nothing
+// takes g_model while holding it.
+std::mutex g_stats_lock;
 Stats g_stats{};
 AdvSlot g_adv[kMaxAdvertisers];
-NimBLEAddress g_target;
-bool g_have_target = false;
+uint8_t g_net_id[6];  // what units' advertisements carry: the address until the network says otherwise
+bool g_id_news = false;
+NodePolicy g_nodes;
 
 NimBLEClient *g_client = nullptr;
 NimBLERemoteCharacteristic *g_chr = nullptr;
@@ -110,6 +113,10 @@ PendingCommands g_pending;
 LinkPolicy g_policy;
 bool g_reply_written = false;
 const char *g_kex_why = "";  // what a flip of the key-exchange form names, after a failed step
+char g_why[160];             // what ended the attempt, for a cool-down's log line
+int16_t g_via_unit = kNoUnit;
+bool g_timed_out = false;    // the last attempt's link ended in a supervision timeout
+bool g_id_logged = false;
 bool g_lasting = false;
 uint8_t g_rolls = 0;
 uint8_t g_failures_in_row = 0;
@@ -189,14 +196,21 @@ void note_form() {
 // for it, and a console line takes milliseconds.
 bool fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool fail(const char *fmt, ...) {
-  char text[sizeof g_stats.last_failure];
   va_list ap;
   va_start(ap, fmt);
-  const int n = vsnprintf(text, sizeof text, fmt, ap);
+  const int n = vsnprintf(g_why, sizeof g_why, fmt, ap);
   va_end(ap);
   // Until a form has lasted, which one a failure followed is the evidence of a unit telling them apart.
-  if (g_reply_written && !g_policy.locked() && n >= 0 && static_cast<size_t>(n) < sizeof text) {
-    snprintf(text + n, sizeof text - n, " (%s)", form_name(g_policy.form()));
+  if (g_reply_written && !g_policy.locked() && n >= 0 && static_cast<size_t>(n) < sizeof g_why) {
+    snprintf(g_why + n, sizeof g_why - n, " (%s)", form_name(g_policy.form()));
+  }
+  char text[sizeof g_stats.last_failure];
+  if (g_via_unit >= 0) {
+    snprintf(text, sizeof text, "via unit %d's own address: %s", g_via_unit, g_why);
+  } else if (g_via_unit == -1) {
+    snprintf(text, sizeof text, "via the network address: %s", g_why);
+  } else {
+    snprintf(text, sizeof text, "%s", g_why);
   }
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -219,31 +233,36 @@ class ScanCallbacks : public NimBLEScanCallbacks {
     const NimBLEAddress address = d->getAddress();
     const bool exact = is_network_address(address.getVal(), g_address);
     const std::string md = d->haveManufacturerData() ? d->getManufacturerData() : std::string();
-    int16_t unit = -1;
-    const bool casambi = parse_advert(reinterpret_cast<const uint8_t *>(md.data()), md.size(), g_address, unit);
-    if (!exact && !casambi) return;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(md.data());
+    if (!exact && !is_casambi(p, md.size())) return;
+    uint8_t addr[6];
+    memcpy(addr, address.getVal(), 6);
+    const uint8_t type = address.getType();
     const int8_t rssi = d->getRSSI();
     const bool connectable = d->isConnectable();
     const std::string text = address.toString();
     const uint32_t now = millis();
     std::lock_guard<std::mutex> hold(g_stats_lock);
+    uint8_t id[6];
+    // From the configured address only: another device can repeat the payload (casambi-bt-hass#53).
+    if (exact && network_id_from(p, md.size(), id) && memcmp(id, g_net_id, 6) != 0) {
+      memcpy(g_net_id, id, 6);
+      g_stats.id_is_address = memcmp(id, g_address, 6) == 0;
+      g_id_news = true;
+    }
+    AdvertInfo info{-1, 0, 0};
+    if (!parse_advert(p, md.size(), g_net_id, info) && !exact) return;
     if (AdvSlot *slot = slot_for(g_adv, text.c_str(), now)) {
-      snprintf(slot->text, sizeof slot->text, "%s", text.c_str());
-      slot->rssi = rssi;
-      slot->unit = unit;
+      note_rssi(*slot, rssi, now);
+      memcpy(slot->addr, addr, 6);
+      slot->addr_type = type;
+      slot->unit = info.unit;
+      slot->len = info.len;
+      slot->protocol = info.protocol;
       slot->network = exact;
       slot->connectable = connectable;
-      slot->used = true;
-      slot->seen = now;
     }
-    if (exact) {  // the configured address, as casambi-bt connects: never a payload match (see parse_advert)
-      g_stats.gateway_rssi = rssi;
-      if (connectable) {
-        g_target = address;
-        g_have_target = true;
-        g_target_seen = true;
-      }
-    }
+    if (exact) g_stats.gateway_rssi = rssi;
   }
 };
 
@@ -344,24 +363,94 @@ void release_scan() {
   s->clearResults();
 }
 
-// full: listen for the whole scan, so the page lists every advertiser, rather than stopping at
-// the network's address.
+// The callback that learns it runs on the host task, under the lock: logged from here.
+void note_network_id() {
+  uint8_t id[6];
+  bool news;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    news = g_id_news && !g_stats.id_is_address;
+    g_id_news = false;
+    memcpy(id, g_net_id, 6);
+  }
+  if (!news || g_id_logged) return;
+  g_id_logged = true;
+  logline("mesh", "the network advertises id %02x:%02x:%02x:%02x:%02x:%02x, not its address: units matched on the advertised id",
+          id[0], id[1], id[2], id[3], id[4], id[5]);
+}
+
+// full: listen for the whole scan, so the page lists every advertiser. Otherwise until something
+// can be dialled, after a supervision timeout until the last lasting target is heard again.
 bool scan(bool full) {
   set_phase(Phase::Scanning);
-  g_target_seen = false;
   NimBLEScan *s = NimBLEDevice::getScan();
   s->setInterval(kScanIntervalMs);
   s->setWindow(kScanWindowMs);
   if (!s->start(kScanMs, false, true)) return fail("the scan would not start");
   if (full) logline("mesh", "listening for every advertiser for %us", (unsigned)(kScanMs / 1000));
   g_scanned = true;
-  while (s->isScanning() && (full || !g_target_seen) && !g_pause) {
+  const uint32_t start = millis();
+  bool enough = false;
+  while (s->isScanning() && !enough && !g_pause) {
     beat();
     absorb_commands();
     vTaskDelay(pdMS_TO_TICKS(50));
+    if (full) continue;
+    const uint32_t now = millis();
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    enough = g_nodes.sticky_back(g_adv, now) || (elapsed(now, start, kChooseScanMs) && g_nodes.choose(g_adv, now).any);
   }
   release_scan();
-  if (!g_target_seen) return fail("the network's address was not heard in a %us scan", (unsigned)(kScanMs / 1000));
+  note_network_id();
+  return true;
+}
+
+// NimBLE prints an address most significant byte first; it holds it least significant first.
+void format_address(const uint8_t a[6], char out[18]) {
+  snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
+}
+
+void log_choice(const Choice &c, const char *address, const char *reason) {
+  char signal[16] = "no advert";
+  if (c.rssi) snprintf(signal, sizeof signal, "%d dBm", c.rssi);
+  if (c.via.unit < 0) {
+    logline("mesh", "chose the network address %s (%s): %s", address, signal, reason);
+    return;
+  }
+  char network[24] = "not usable";
+  if (c.network_rssi) snprintf(network, sizeof network, "%d dBm", c.network_rssi);
+  logline("mesh", "chose unit %d's own address %s (%s, %s; network address %s)", c.via.unit, address, signal, reason,
+          network);
+}
+
+// What this attempt dials; it never changes during a session.
+bool choose_target(Choice &c) {
+  char address[18] = "", reason[sizeof g_stats.via_reason];
+  uint8_t nodes_heard = 0;
+  bool network_heard = false;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    const uint32_t now = millis();
+    c = g_nodes.choose(g_adv, now);
+    g_nodes.dial(c);
+    for (const AdvSlot &a : g_adv) {
+      if (!current(a, now)) continue;
+      if (a.network) network_heard = true;
+      else if (a.unit >= 0) nodes_heard++;
+    }
+    if (c.any) format_address(c.via.addr, address);
+    reason_text(c, reason, sizeof reason);
+    g_stats.via_unit = c.any ? c.via.unit : kNoUnit;
+    memcpy(g_stats.via_address, address, sizeof address);
+    memcpy(g_stats.via_reason, reason, sizeof reason);
+    g_stats.via_advert_rssi = c.rssi;
+  }
+  g_via_unit = c.any ? c.via.unit : kNoUnit;
+  if (!c.any) {
+    return fail("nothing usable heard in a %us scan (%u node adverts, network address %s)", (unsigned)(kScanMs / 1000),
+                nodes_heard, network_heard ? "heard" : "not heard");
+  }
+  log_choice(c, address, reason);
   return true;
 }
 
@@ -386,6 +475,7 @@ void start_survey() {
 void end_survey() {
   release_scan();
   set_surveying(false);
+  note_network_id();
 }
 
 bool write(const uint8_t *data, size_t len) {
@@ -423,20 +513,25 @@ bool read_conn_info() {
   return changed;
 }
 
-bool connect() {
+bool connect(const Via &via) {
   set_phase(Phase::Connecting);
-  NimBLEAddress target;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.attempts++;
-    target = g_target;
   }
+  // Not NimBLEAddress(bytes, type): that one reverses them.
+  ble_addr_t raw{};
+  raw.type = via.type;
+  memcpy(raw.val, via.addr, 6);
+  const NimBLEAddress target(raw);
   g_link_lost = false;
   g_disconnect_reason = 0;
   xQueueReset(g_rx);
   // The last session may have taken the gateway's interval.
   g_client->setConnectionParams(kIntervalMin, kIntervalMax, kLatency, kSupervision);
   const uint32_t start = millis();
+  // Attributes found afresh each time: their handles differ between units ("Handle: 8" in
+  // casambi-bt-hass#41, "Handle: 9" in #94).
   if (!g_client->connect(target, true, false, true)) {
     const int err = g_client->getLastError();
     return fail("connect failed (0x%x) after %ums: %s", err, (unsigned)(millis() - start), error_name(err));
@@ -472,9 +567,16 @@ bool handshake(End &end) {
     return fail("unexpected first answer: %02x %02x, %u bytes (protocol %u expected)", first.data()[0],
                 first.size() > 1 ? first.data()[1] : 0, (unsigned)first.size(), g_net->protocol);
   }
+  int16_t advertised;
+  bool mismatch;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.gateway_unit = g_info.unit;
+    advertised = g_nodes.target().unit;
+    mismatch = g_nodes.on_node_info(g_info.unit);
+  }
+  if (mismatch) {
+    logline("mesh", "unit %d's advertisement led to unit %u: not trusted again this boot", advertised, g_info.unit);
   }
   if (!g_chr->subscribe(true, on_notify, true)) return fail("subscribing to the gateway's notifications");
 
@@ -806,6 +908,7 @@ bool gate(End &end) {
     }
     logline("mesh", "link %d dBm through unit %u after %us: below %d dBm, roll %u of %u", rssi, g_info.unit,
             (unsigned)((millis() - g_back_at) / 1000), kGateDbm, g_rolls, kMaxRolls);
+    snprintf(g_why, sizeof g_why, "link %d dBm, below %d dBm", rssi, kGateDbm);
     end = End::Rolled;
     return false;
   }
@@ -852,6 +955,11 @@ End serve() {
     if (!g_lasting && elapsed(millis(), g_ready_since, kStableMs)) {
       g_lasting = true;
       g_failures_in_row = 0;
+      {
+        std::lock_guard<std::mutex> hold(g_stats_lock);
+        g_nodes.on_lasting();
+        g_stats.node_failures = g_nodes.node_failures();
+      }
       if (!g_policy.locked()) {
         g_policy.on_lasting();
         note_form();
@@ -910,6 +1018,7 @@ void ended(End end) {
       snprintf(text, sizeof text, "a write failed on a live link; hung up after %us", secs);
       break;
   }
+  snprintf(g_why, sizeof g_why, "%s", text);
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.link_rssi = 0;
@@ -934,6 +1043,19 @@ void flipped(End end, uint32_t since_auth) {
           form_bytes(next == KexForm::App ? KexForm::Library : KexForm::App), why, form_bytes(next));
 }
 
+void after_nodes(const Attempt &a) {
+  int16_t unit;
+  NodePolicy::Outcome o;
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    unit = g_nodes.target().unit;
+    o = g_nodes.after_attempt(a, millis());
+    g_stats.node_failures = g_nodes.node_failures();
+  }
+  if (o.cooled) logline("mesh", "unit %d's own address cooled for %u min: %s", unit, (unsigned)(kCoolMs / 60000), g_why);
+  if (o.fell_back) logline("mesh", "%u node attempts failed: back to the network address", kFallbackAfter);
+}
+
 void task(void *) {
   for (;;) {
     beat();
@@ -944,25 +1066,33 @@ void task(void *) {
       continue;
     }
     g_reconnect = false;
-    bool have_target;
+    g_via_unit = kNoUnit;
+    g_why[0] = '\0';
+    Choice c;
     {
       std::lock_guard<std::mutex> hold(g_stats_lock);
-      have_target = g_have_target;
+      c = g_nodes.choose(g_adv, millis());
     }
     // The first scan after boot runs in full, and so does one the page asks for.
-    const bool asked = g_survey.exchange(false);
-    const bool rescan = asked || !have_target || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0);
+    const bool listen = g_survey.exchange(false);
+    const bool rescan = listen || !c.any ||
+                        (c.why != Why::Asked && (g_timed_out || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0)));
     g_reply_written = false;
     g_lasting = false;
     End end = End::Failed;
-    if ((!rescan || scan(asked || !g_scanned)) && connect() && handshake(end) && settle(end) && gate(end)) {
+    if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) && settle(end) &&
+        gate(end)) {
       end = serve();
       if (g_surveying) end_survey();
       ended(end);
     }
     const uint32_t since_auth = millis() - g_back_at;
+    const bool link_lost = g_link_lost;
+    g_timed_out = link_lost && g_disconnect_reason == 0x208;
     hang_up();
-    if (g_policy.after_attempt({g_reply_written, end})) flipped(end, since_auth);
+    const Attempt attempt{g_reply_written, end, g_lasting, link_lost, g_timed_out, g_policy.locked()};
+    after_nodes(attempt);
+    if (g_policy.after_attempt(attempt)) flipped(end, since_auth);
     const bool backoff = backs_off(end, g_lasting);
     if (backoff && g_failures_in_row < 255) g_failures_in_row++;
     if (!backoff || g_pause) continue;
@@ -991,6 +1121,20 @@ const char *phase_name(Phase p) {
 void begin(Network *network, const uint8_t address[6]) {
   g_net = network;
   memcpy(g_address, address, 6);
+  // Once: the network cannot change without a reboot, and the policy runs under g_stats_lock.
+  UnitSet lights{};
+  {
+    std::lock_guard<std::mutex> hold(g_model);
+    for (uint8_t i = 0; i < network->nunits; i++) {
+      const uint8_t id = network->units[i].device_id;
+      if (is_light(*network, id, -1)) lights.add(id);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    memcpy(g_net_id, address, 6);
+    g_nodes.set_lights(lights);
+  }
   g_loop_beat = millis();  // called from the loop, possibly after a long cloud fetch
   g_rx = xQueueCreate(kRxDepth, sizeof(Rx));
   g_cmd = xQueueCreate(kCmdDepth, sizeof(Command));
@@ -1026,6 +1170,16 @@ void reconnect() { g_reconnect = true; }
 
 void survey() { g_survey = true; }
 
+bool connect_via(int16_t unit) {
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    if (!g_nodes.ask(g_adv, unit)) return false;
+    g_stats.node_failures = 0;
+  }
+  g_reconnect = true;
+  return true;
+}
+
 void pause() { g_pause = true; }
 
 bool take_refresh_request() { return g_refresh.exchange(false); }
@@ -1057,8 +1211,13 @@ uint8_t advertisers(Advertiser *out, uint8_t cap) {
     a.address[sizeof a.address - 1] = '\0';
     a.rssi = s.rssi;
     a.unit = s.unit;
+    a.len = s.len;
+    a.protocol = s.protocol;
     a.network = s.network;
     a.connectable = s.connectable;
+    a.candidate = g_nodes.candidate(s, now);
+    a.distrusted = !s.network && g_nodes.distrusted(s.unit);
+    a.cooling_ms = s.network ? 0 : g_nodes.cool_left_ms(s.unit, now);
     a.age_ms = now - s.seen;
   }
   for (uint8_t i = 1; i < n; i++) {  // strongest first

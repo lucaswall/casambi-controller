@@ -8,16 +8,53 @@ list names.
 
 ## The network
 
-A network is identified by a Bluetooth address. A unit advertises under it — service `0xFE4D`,
-manufacturer data (company 963) starting with that same address and the protocol version — and
-accepts the connection. Each unit also advertises under its own address, with the network
-address 12 bytes into its manufacturer data and its unit id right after (`parse_advert`,
-`test_adverts_tell_the_network_from_its_units`). The page lists both kinds under "Heard on the
-radio", with whether each accepts connections.
+A network is known by a Bluetooth address, a role Casambi moves between units: whichever unit
+holds it advertises under it — service `0xFE4D`, manufacturer data (company 963) of 7 to 21 bytes
+starting with the network id — and accepts the connection. Each unit also advertises under its own
+address, in at least 23 bytes: the network id at bytes 12–17, its unit id at 18 and
+`flags:3 | protocol:5` at 19 (`parse_advert`, `test_adverts_tell_the_network_from_its_units`;
+the official Android app's layout, as the rankjie fork's `select_gateway` reads it). The network
+id starts as the configured address and is learned from the short advertisement at that address
+only (`network_id_from`), as the official app takes it; a difference is logged once and shown on
+the page. A short advertisement at any other address is listed as "network data from" it and never
+dialled: other devices repeat it byte for byte (a TV did, in casambi-bt-hass#53).
 
-The board connects to the configured address, as casambi-bt does, and never picks an advertiser
-by its payload: other devices can repeat the network's advertisement byte for byte (a TV did, in
-casambi-bt-hass#53). The page lists such a repeat as "network data from" its own address.
+Any unit of the network takes the session and reaches the whole mesh through it. The Casambi app
+connects to the first unit it sees, usually the strongest (Casambi support article 12000103988),
+and the rankjie fork authenticated through a chosen unit's own address on a real network, the
+first read confirming that unit, and heard as many units as through the network address. Before
+each attempt the board chooses from what its scans heard (`NodePolicy` in
+`include/connect_policy.h`, pinned by `test_connect_policy`), first rule that applies:
+
+1. **Connect via** on the page: that unit's own address, or the network address, for one attempt.
+2. **Two failed attempts in a row through units' own addresses**: the network address, as
+   casambi-bt connects, when it has been heard. A failed attempt through it lets the units be tried
+   again.
+3. **The target of the last session that lasted 30 s**, even unheard for long (a unit serving a
+   session need not advertise), unless it is cooling down, it and another candidate were both
+   heard in the last 30 s and the other is 6 dB stronger, or the link ended in a supervision timeout
+   and it has not been heard since. A failure through it ends its claim.
+4. **The strongest unit's own address**: heard twice in the last 30 s, at least 23 bytes, protocol
+   10 or more, connectable, a light (battery units such as the Xpress switch do not repeat, by
+   Casambi's installer guide), neither cooling down nor distrusted — unless the network address is
+   6 dB stronger.
+5. **The network address**, heard connectable in the last 30 s.
+6. Nothing: the board scans and chooses again. A scan listens 2 s at least, then until a rule
+   applies, 6 s at most; after a supervision timeout it also stops once the last target is heard.
+   The first scan after boot, and one Listen asks for, run the full 6 s.
+
+A unit's own address is cooled down for 5 minutes after a failure it caused: no connection, no
+characteristic, no first read, a link drop during the handshake, a key exchange that failed once
+the form is locked (session step 4), a session ended within 30 s of ready, or a roll of the RSSI
+gate. Never for a refused key (`06`, the network's answer) or a key exchange the unlocked form may
+have caused. A first read naming another unit than the advertisement did keeps the session (keys
+are network-wide), but that advertisement is not trusted again for the boot. Signal strengths are
+smoothed, a quarter of each new report, and start over after 30 s unheard. Every choice, cool-down,
+fallback and mismatch is logged with its reason, and the page shows the reason beside the target.
+
+The cloud document's unit addresses are never dialled: akumap/esp32-casambi found the connected
+address matching none of them, and the Homey implementation found the cloud unit address differing
+from the connectable one.
 
 Everything about a network — its units, their fixture types, scenes, and the keys — lives in the
 Casambi cloud. The board asks for it once and keeps it (see `include/network_doc.h`):
@@ -157,3 +194,5 @@ are in `docs/code-standards.md`.
 | The key-exchange reply is the official app's 67 bytes first, and the other form after any attempt that sent it and did not last 30 s, until one form lasts (session step 4) | 66 bytes, `02 x y 01` | the official Android 3.21.0 app, decompiled in the rankjie fork (Apache-2.0), accepted by a real network there. Falls back to casambi-bt's form by itself, logged |
 | The session is ready once the units have reported after authentication, 4 s at most; held commands are judged at the authentication (session step 6) | ready at the authentication answer | the state packets after authentication logged in casambi-bt-hass#33, #35, #41 and #94; nothing sent changes |
 | A link below -85 dBm, read after that wait, is hung up and dialled again: at most twice, never while commands are held, and within 8 s of a drop | keeps whichever unit answered | akumap/esp32-casambi (MIT), on ESP32 hardware; the last draw is always kept |
+| The board dials the strongest light's own address, by the rules under "The network" | dials the network address only | Casambi support article 12000103988 (the app connects to the first unit it sees, usually the strongest); the rankjie fork (Apache-2.0), on a real network: authenticated through a chosen unit's own address, first read confirming it; akumap/esp32-casambi (MIT), on ESP32: the network address is a draw among units. Falls back to the network address by itself after two failed node attempts, logged |
+| The network id is read from the configured address's own short advertisement | not read | the official app, as the rankjie fork's `select_gateway` restates it (Apache-2.0); casambi-bt-hass#53 shows the short form repeated elsewhere, so no other address is read |

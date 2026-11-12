@@ -232,22 +232,50 @@ void test_addresses_parse_in_either_form() {
   TEST_ASSERT_FALSE(parse_address("", a));
 }
 
+// The layouts the rankjie fork's select_gateway reads (from the official app's ip.s), run on these
+// payloads: it picks the 23-byte node, refuses protocol 9, 22 bytes, another id, and a 22-byte
+// short form, and takes a 21-byte one.
 void test_adverts_tell_the_network_from_its_units() {
   const uint8_t net[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x01};
   uint8_t md[32];
-  int16_t unit = 0;
-  size_t n = unhex("c30300005e0053010b", md);  // the network's own: address and protocol
-  TEST_ASSERT_TRUE(parse_advert(md, n, net, unit));
-  TEST_ASSERT_EQUAL_INT16(-1, unit);
-  n = unhex("c30300005e0053101fba0032000000005e005301", md);  // cut before the unit id
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
-  n = unhex("c30300005e0053101fba0032000000005e005301142b0000f2", md);
-  TEST_ASSERT_TRUE(parse_advert(md, n, net, unit));
-  TEST_ASSERT_EQUAL_INT16(20, unit);
-  n = unhex("c3030102030405060b", md);  // another network
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
+  AdvertInfo a{};
+  size_t n = unhex("c30300005e0053010b", md);  // the short form: the network id and the protocol
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
+  TEST_ASSERT_EQUAL_INT16(-1, a.unit);
+  TEST_ASSERT_EQUAL_UINT8(7, a.len);
+  n = unhex("c303a1a2a3a4a5a6a7a8a9aaabac00005e005301072b0000f2", md);
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
+  TEST_ASSERT_EQUAL_INT16(7, a.unit);
+  TEST_ASSERT_EQUAL_UINT8(23, a.len);
+  TEST_ASSERT_EQUAL_UINT8(11, a.protocol);
+  md[2 + 19] = 0x09;
+  TEST_ASSERT_TRUE(parse_advert(md, n, net, a));
+  TEST_ASSERT_EQUAL_UINT8(9, a.protocol);
+  TEST_ASSERT_TRUE(parse_advert(md, n - 1, net, a));
+  TEST_ASSERT_EQUAL_UINT8(22, a.len);
+  TEST_ASSERT_EQUAL_INT16(7, a.unit);
+  n = unhex("c303a1a2a3a4a5a6a7a8a9aaabac00005e005301", md);  // cut before the unit id
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  n = unhex("c303a1a2a3a4a5a6a7a8a9aaabac010203040506072b0000f2", md);  // another network's node
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+  n = unhex("c3030102030405060b", md);
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
   n = unhex("4c0000005e0053010b", md);  // another company
-  TEST_ASSERT_FALSE(parse_advert(md, n, net, unit));
+  TEST_ASSERT_FALSE(parse_advert(md, n, net, a));
+}
+
+void test_the_network_id_comes_from_the_short_form() {
+  uint8_t md[32], id[6] = {0};
+  const uint8_t want[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x01};
+  size_t n = unhex("c30300005e0053010b", md);
+  TEST_ASSERT_TRUE(network_id_from(md, n, id));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(want, id, 6);
+  n = unhex("c30300005e00530100000000000000000000000000000000", md);  // 22 bytes: a node's length
+  TEST_ASSERT_FALSE(network_id_from(md, n, id));
+  TEST_ASSERT_TRUE(network_id_from(md, n - 1, id));
+  TEST_ASSERT_FALSE(network_id_from(md, 8, id));  // 6 bytes
+  n = unhex("4c0000005e0053010b", md);
+  TEST_ASSERT_FALSE(network_id_from(md, n, id));
 }
 
 void test_the_network_is_recognised_by_its_address() {
@@ -277,6 +305,7 @@ int main() {
   RUN_TEST(test_short_bodies_emit_nothing);
   RUN_TEST(test_addresses_parse_in_either_form);
   RUN_TEST(test_adverts_tell_the_network_from_its_units);
+  RUN_TEST(test_the_network_id_comes_from_the_short_form);
   RUN_TEST(test_the_network_is_recognised_by_its_address);
   return UNITY_END();
 }

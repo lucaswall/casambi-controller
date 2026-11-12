@@ -3,7 +3,8 @@
 // the lights, and a CDN round trip is the one thing that would make it hang. Everything shown
 // arrives through textContent, never innerHTML: unit and scene names come from the Casambi app.
 // A slider is held by pointer events, not focus: Safari never focuses a range input, so a poll
-// would move it under the finger, and Chrome keeps it focused long after release. The errors are
+// would move it under the finger, and Chrome keeps it focused long after release. A touch on the
+// heard list holds it still for 5 s, so a poll cannot replace a button being tapped. The errors are
 // fetched when their count changes, and after a reboot, which restarts the count at zero.
 
 namespace casambi::web {
@@ -26,6 +27,7 @@ h2 button{margin-left:auto}
 .grid div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:4px 0}
 .grid span{color:var(--dim)}
 .grid b{text-align:right;overflow-wrap:anywhere}
+.grid button{flex:none;padding:2px 8px}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 .row{display:grid;grid-template-columns:12px 1fr auto;gap:4px 10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
 .row .dot{width:10px;height:10px;border-radius:50%;background:var(--line)}
@@ -111,6 +113,24 @@ const req=r=>r?" · last "+r.interval_min_ms+"-"+r.interval_max_ms+" ms, latency
 const hex=v=>v.toString(16).padStart(2,"0");
 const kex=k=>(k.kex_form==="app"?"app form (67 bytes)":"casambi-bt form (66 bytes)")+(k.kex_locked?" · locked":" · until a session lasts");
 const burst=(b,m)=>!b?"-":b.first_ms===null?"no report":"first after "+b.first_ms+" ms · "+b.units+" of "+m+" units ("+b.online+" online) by "+b.ms+" ms";
+const via=k=>k.via===null?"-":(k.via_unit<0?"the network address":"unit "+k.via_unit+"'s own address")+" ("+k.via_reason+")"+(k.node_failures?" · "+k.node_failures+" failed through units":"");
+let heardHold=0;$("heard").onpointerdown=()=>{heardHold=Date.now()+5000};
+function heard(list){
+ if(Date.now()<heardHold)return;
+ if(!list.length)return rows($("heard"),[["nothing yet","-"]]);
+ $("heard").replaceChildren(...list.map(a=>{
+  const d=el("div"),node=!a.network&&a.unit>=0,where=a.network?"the network address":"unit "+a.unit;
+  const v=dbm(a.rssi)+" · "+ago(a.age_s)+(a.connectable?" · connectable":a.network?" · not connectable":"")+(node?" · "+a.len+" B, protocol "+a.protocol:"")+
+   (a.candidate?" · candidate":"")+(a.cooling_s!==null?" · cooling "+dur(a.cooling_s):"")+(a.distrusted?" · not trusted":"");
+  d.append(el("span",null,a.network?"network "+a.address:a.unit<0?"network data from "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")"),
+   el("b",a.distrusted||a.cooling_s!==null||a.network&&!a.connectable?"warn":a.candidate?"ok":null,v));
+  if(a.network||node&&a.len>=23&&a.protocol>=10){
+   const b=el("button",null,"Connect via");
+   b.onclick=()=>{if(confirm("End the session and connect via "+where+"?"))post("/api/connect?via="+(a.network?"network":a.unit))};
+   d.append(b);
+  }
+  return d}));
+}
 const auth=a=>!a?"-":(a.code===5?"authenticated (answer 05"+(a.role!==null?", role "+a.role+", inferred":"")+")":(a.code===null?"empty answer":"answer "+hex(a.code))+": unexpected, continuing")+(a.bytes!==34?" · "+a.bytes+" bytes":"");
 async function status(){
  let why="unreachable";
@@ -118,9 +138,9 @@ async function status(){
   const r=await get("/api/status");
   if(!r.ok){why=(await r.text()).trim()||why;throw 0}
   const s=await r.json(),k=s.link,n=s.network,d=s.device,g=s.heard.find(a=>a.network);
-  rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["gateway",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
+  rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["via",via(k),k.node_failures?"warn":""],["serving unit",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
    ["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34)?"warn":""],["key exchange",kex(k)],
-   ["signal","link "+dbm(k.link_rssi)+" · settled "+dbm(k.settled_rssi)+" · gateway "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
+   ["signal","link "+dbm(k.link_rssi)+" · settled "+dbm(k.settled_rssi)+" · advert when chosen "+dbm(k.via_advert_rssi)+" · network address "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
    ["state burst",burst(k.burst,n.units)],
    ["session",k.ready?dur(k.session_s)+" · last valid packet "+ago(k.valid_rx_age_s):"-"],["longest session",dur(k.longest_s)],
    ["connection",k.interval_ms?k.interval_ms+" ms interval · "+k.supervision_ms+" ms timeout · mtu "+k.mtu:"-"],
@@ -131,9 +151,8 @@ async function status(){
    ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
   lights(s.lights);scenes(s.scenes);
   $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
-  rows($("heard"),s.heard.length?s.heard.map(a=>[a.network?"network "+a.address:a.unit<0?"network data from "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")",
-   dbm(a.rssi)+" · "+ago(a.age_s)+(a.connectable?" · connectable":a.network?" · not connectable":""),a.network?(a.connectable?"ok":"warn"):""]):[["nothing yet","-"]]);
-  rows($("network"),[["name",n.name||"-"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
+  heard(s.heard);
+  rows($("network"),[["name",n.name||"-"],["advertised id",n.id_is_address?"its address":"not its address: units matched on the advertised id"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
   rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)],["reset",d.reset,/PANIC|WATCHDOG|BROWNOUT/.test(d.reset)?"bad":""],
    ["heap",kb(d.heap)+" free · min "+kb(d.heap_min)+" · largest block "+kb(d.heap_max_block)],["stack free","loop "+d.stack_loop_free+" B · mesh "+d.stack_mesh_free+" B"],
    ["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
