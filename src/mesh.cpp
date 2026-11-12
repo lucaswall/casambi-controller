@@ -1823,7 +1823,7 @@ void run_watch(const Probe &p, const NimBLEAddress &target, ProbeResult &r) {
   g_connect_fail = 0;  // NimBLE never clears its last error, and an asynchronous failure does not set it
   const uint32_t start = millis();
   if (g_client->connect(target, true, true, false)) {
-    while (!g_client->isConnected() && !elapsed(millis(), start, kConnectTimeoutMs + 1000) && !g_pause &&
+    while (!g_client->isConnected() && !elapsed(millis(), start, kConnectTimeoutMs + 3000) && !g_pause &&
            g_connect_fail == 0) {
       beat();
       vTaskDelay(pdMS_TO_TICKS(2));
@@ -1852,7 +1852,16 @@ void run_watch(const Probe &p, const NimBLEAddress &target, ProbeResult &r) {
     release_scan();
   } else {
     r.error = g_connect_fail;
-    if (g_client->isConnected() == false) ble_gap_conn_cancel();  // still initiating at the deadline
+    if (g_connect_fail == 0) {
+      // Still initiating at the deadline: cancelled, and the client is back to disconnected only
+      // when NimBLE's connect event for the cancel has come.
+      ble_gap_conn_cancel();
+      const uint32_t at = millis();
+      while (g_connect_fail == 0 && !elapsed(millis(), at, 2000)) {
+        beat();
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+    }
   }
   set_stretch(0);
   g_watching = false;

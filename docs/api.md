@@ -157,7 +157,8 @@ target's advertisements, sends the request with no redials, counts the advertise
 link forms or fails, then listens 5 s more (`link.probe.watch`: `before`, `during`, `after`, each
 with `adverts`, `ms` and `first_ms`). A peer that received the request stops advertising that
 address until about six connection intervals have passed; one that missed it keeps advertising.
-With `interval_min=interval_max=3200` (4 s) the pause is about 24 s. Watch the network address:
+With `interval_min=interval_max=800` (1 s) the pause is about 6 s; at 3200 (4 s) this
+controller sent no request at all. Watch the network address:
 a unit keeps advertising its own address while connected, but not the network's.
 
 ### Did the light change?

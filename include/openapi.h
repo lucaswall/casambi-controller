@@ -722,7 +722,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
        "type": "integer",
        "enum": [0, 1]
       },
-      "description": "1: listen 5 s for the target's advertisements, send the request with no redials, count them until it links or fails, then 5 s more (link.probe.watch). A peer that received the request stops advertising that address for about six intervals; one that did not keeps advertising. Use a long interval (3200) to make the pause plain"
+      "description": "1: listen 5 s for the target's advertisements, send the request with no redials, count them until it links or fails, then 5 s more (link.probe.watch). A peer that received the request stops advertising that address for about six intervals; one that did not keeps advertising. Use a long interval (800, 1 s: about a 6 s pause) to make the pause plain; the controller sent no request at 3200"
      }
     ],
     "responses": {
