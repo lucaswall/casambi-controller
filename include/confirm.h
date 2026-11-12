@@ -67,10 +67,10 @@ class Confirmations {
  public:
   // A newer command for a unit replaces what an older one awaited from it: the unit can go
   // straight to the newer state, so the older one is neither confirmed nor missed. A full table
-  // drops its oldest single-unit entry; a group entry carries its members' fallback, so when all
-  // are group entries the oldest goes to expired() at once.
+  // hands gone() its oldest single-unit entry, or, when all are group entries, its oldest one,
+  // which carries its members' fallback.
   template <class Fn>
-  void on_sent(uint64_t expect, uint64_t noop, uint32_t now, const Expect &what, const Command &cmd, Fn &&expired) {
+  void on_sent(uint64_t expect, uint64_t noop, uint32_t now, const Expect &what, const Command &cmd, Fn &&gone) {
     const uint64_t units = expect | noop;
     if (!units) return;
     for (uint8_t i = 0; i < count_;) {
@@ -86,10 +86,10 @@ class Confirmations {
       uint8_t i = 0;
       while (i < count_ && is_group(slots_[i].cmd)) i++;
       if (i == count_) {
-        retire(0, expired);
+        retire(0, gone);
       } else {
-        remove(i);
         counts_.dropped++;
+        gone(take(i));
       }
     }
     slots_[count_++] = {expect, noop, now, what, cmd, static_cast<uint8_t>(popcount(units))};
@@ -144,15 +144,15 @@ class Confirmations {
     }
   }
 
-  // The session ended: group entries go to fn now, so their members can be sent in the next one;
-  // the rest are dropped.
+  // The session ended: every entry goes to fn, a group entry so its members can be sent in the
+  // next one.
   template <class Fn>
   void end_session(Fn &&fn) {
-    for (uint8_t i = 0; i < count_;) {
-      if (is_group(slots_[i].cmd)) {
-        retire(i, fn);
+    while (count_) {
+      if (is_group(slots_[0].cmd)) {
+        retire(0, fn);
       } else {
-        remove(i);
+        fn(take(0));
       }
     }
   }
@@ -165,11 +165,15 @@ class Confirmations {
 
   template <class Fn>
   void retire(uint8_t i, Fn &&fn) {
+    counts_.unconfirmed += popcount(slots_[i].expect);
+    counts_.noop_silent += popcount(slots_[i].noop);
+    fn(take(i));
+  }
+
+  Sent take(uint8_t i) {
     const Sent s = slots_[i];
-    counts_.unconfirmed += popcount(s.expect);
-    counts_.noop_silent += popcount(s.noop);
     remove(i);
-    fn(s);
+    return s;
   }
 
   void confirmed(uint32_t latency) {

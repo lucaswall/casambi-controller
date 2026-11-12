@@ -121,7 +121,7 @@ frequency pair, the firmware version, and Control hierarchy (`docs/home-assistan
 | Supervision timeout | 4 s | the gateway asks for 1 s, which drops the session on a second of interference |
 | Gateway parameter requests | accepted, keeping 4 s at least | the gateway's interval and latency, and the longer timeout of the two; the page counts them and shows the last |
 | ATT MTU | 247 | whole unit-state packets in one notification |
-| RSSI gate | -85 dBm, read after the state burst, 2 s after authentication at the earliest | the network address lands on whichever unit answers first, so a weaker link is hung up and dialled again, at most twice, keeping the last draw; through a unit's own address that unit cools down and the next choice is made. Never while commands are held, and only within 8 s of a drop, so a reconnect stays inside Home Assistant's 15 s hold (akumap/esp32-casambi, on ESP32 hardware) |
+| RSSI gate | -85 dBm, read after the state burst, 2 s after authentication at the earliest | the network address lands on whichever unit answers first, so a weaker link is hung up and dialled again, at most twice, keeping the last draw; through a unit's own address that unit cools down and the next choice is made. Never while commands are held, never for an attempt asked with Connect via, and only within 8 s of a drop, so a reconnect stays inside Home Assistant's 15 s hold (akumap/esp32-casambi, on ESP32 hardware) |
 | Unit choice | strongest light, 6 dB over the network address or the last lasting target to move; a 5-minute cool-down after a failure the unit caused; the network address after two failures in a row | `docs/protocol.md`, "The network" |
 | Scan | passive: 50 ms in every 100 ms, 6 s at most; Listen during a session, 30 ms in every 300 ms | everything the board reads is in the advertisement itself. Field reports say switching casambi_bt's adapter to passive scanning ended its drops (casambi-bt-hass#37; the Home Assistant forum's "CASAMBI BLE Light Support" thread), and one, in casambi-bt-hass#37 on 2024-10-31, that it did not: reported, not proven |
 
@@ -167,8 +167,9 @@ as in the log. In the Mesh link card:
   "no matching state report within 2 s" line in the log, one line per pass however many. *no-op*
   counts commands to a light already in that state: *reported* when the unit reported anyway,
   *silent* when it did not. *pushed out*: more than eight commands awaited at once, so the oldest
-  stopped being tracked. Scenes, and units offline by their last report, are not tracked. Nothing
-  is resent either way: these numbers are what would decide whether to.
+  stopped being tracked; its unit is marked "no report of the last command" until it reports, as
+  are the units of commands a session ended on. Scenes, and units offline by their last report,
+  are not tracked. Nothing is resent either way: these numbers are what would decide whether to.
 - **writes**: the last and the longest acknowledged operation write. Over 300 ms is logged.
 - **switch packets**: type-7 packets, the frames from units in them (copies counted apart), and
   frames from clients (this board, the app, Home Assistant's integration on another host). The log

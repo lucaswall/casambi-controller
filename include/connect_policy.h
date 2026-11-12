@@ -17,7 +17,7 @@ namespace casambi {
 // Shorter, it is a failed attempt, or a gateway that ends every session would be redialled forever.
 constexpr uint32_t kStableMs = 30000;
 
-// Asked: Reconnect, or a pause for OTA. Rolled: the RSSI gate hanging up before ready. Neither is a
+// Asked: Reconnect, Connect via, or a pause for OTA. Rolled: the RSSI gate hanging up before ready. Neither is a
 // failure, backs off or says anything about the key-exchange form. WriteFailed is not a drop.
 enum class End : uint8_t { Failed, Refused, Rolled, Asked, Dropped, Desynchronised, WriteFailed };
 
@@ -52,14 +52,15 @@ constexpr int kGateDbm = -85;
 constexpr uint8_t kMaxRolls = 2;
 constexpr uint32_t kRollBudgetMs = 8000;  // after a drop: inside Home Assistant's 15 s hold
 
-// Never while a command waits: a roll would trade the command just sent for link quality.
-inline bool may_roll(uint8_t rolls, bool held, bool recovering, uint32_t since_drop_ms) {
-  return rolls < kMaxRolls && !held && (!recovering || since_drop_ms < kRollBudgetMs);
+// Never while a command waits: a roll would trade the command just sent for link quality. Never
+// for an attempt asked from the page (asked): the address dialled is the comparison being made.
+inline bool may_roll(uint8_t rolls, bool held, bool asked, bool recovering, uint32_t since_drop_ms) {
+  return !asked && rolls < kMaxRolls && !held && (!recovering || since_drop_ms < kRollBudgetMs);
 }
 
 // 0 is a reading that failed: kept.
-inline bool should_roll(int rssi, uint8_t rolls, bool held, bool recovering, uint32_t since_drop_ms) {
-  return rssi != 0 && rssi < kGateDbm && may_roll(rolls, held, recovering, since_drop_ms);
+inline bool should_roll(int rssi, uint8_t rolls, bool held, bool asked, bool recovering, uint32_t since_drop_ms) {
+  return rssi != 0 && rssi < kGateDbm && may_roll(rolls, held, asked, recovering, since_drop_ms);
 }
 
 // The mesh task's alone: no lock.

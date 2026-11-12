@@ -58,8 +58,8 @@ difference each one supports.
 - **akumap/esp32-casambi** (MIT): measurements on ESP32 hardware.
 - **lian/esp32-casambi** (MIT).
 - **tomshinsky/casambi-lighting-homey** (Apache-2.0): hardware notes.
-- Field reports in **lkempf/casambi-bt-hass** and **fdebrus/casambi-ha** (facts only: neither has a
-  licence).
+- Field reports and the battery conversion in **lkempf/casambi-bt-hass**,
+  **rankjie/casambi-bt-hass** and **fdebrus/casambi-ha** (facts only: none has a licence).
 - Casambi's published documentation.
 
 This is not affiliated with or endorsed by Casambi.

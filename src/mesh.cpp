@@ -490,6 +490,9 @@ bool choose_target(Choice &c) {
     const uint32_t now = millis();
     c = g_nodes.choose(g_adv, now);
     g_nodes.dial(c);
+    // This dial answers the page's Connect via; its reconnect flag, set under this lock, must not
+    // end it at the settle.
+    if (c.why == Why::Asked) g_reconnect = false;
     for (const AdvSlot &a : g_adv) {
       if (!current(a, now)) continue;
       if (a.network) network_heard = true;
@@ -827,7 +830,15 @@ void group_done(const Sent &s, bool ended) {
   logline("mesh", "%s%s%s", head, sent, left);
 }
 
-void group_expired_early(const Sent &s) { group_done(s, false); }
+// An entry the table gave up before its 2 s: pushed out of a full one, or its session ended
+// (ended). A unit entry's local echo would otherwise pass for a report, and a later group command
+// would skip that unit as a no-op.
+void entry_gone(const Sent &s, bool ended) {
+  if (is_group(s.cmd)) group_done(s, ended);
+  else mark_unconfirmed(s.expect);
+}
+
+void pushed_out(const Sent &s) { entry_gone(s, false); }
 
 // One operation for a group or every unit, checked against each member with a light as a unit
 // command is (confirm.h); group_done() sends their own command to those that do not show it.
@@ -862,7 +873,7 @@ bool execute_group(const Command &c) {
   }
   const uint32_t sent_at = millis();
   if (!send(a)) return false;
-  g_confirm.on_sent(expect, noop, sent_at, what, c, group_expired_early);
+  g_confirm.on_sent(expect, noop, sent_at, what, c, pushed_out);
   const uint64_t own = fallback_members(onoff, c.seq, g_touch, g_scene_seq);
   for (uint8_t i = 0; i < g_net->nunits; i++) {
     if (own >> i & 1) take_for_unit(i, c);
@@ -910,8 +921,7 @@ bool execute(const Command &c) {
   if (!send(a)) return false;
   if (how != Track::None) {
     const uint64_t bit = uint64_t{1} << index;
-    g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c,
-                      group_expired_early);
+    g_confirm.on_sent(how == Track::Expect ? bit : 0, how == Track::Noop ? bit : 0, sent_at, what, c, pushed_out);
   }
   if (a.state && index >= 0) {
     std::lock_guard<std::mutex> hold(g_model);
@@ -1212,7 +1222,8 @@ void log_burst() {
 
 // casambi-bt is ready at the authentication answer, and a held command built on a unit's state
 // would then build on the state before the outage. The settle bounds and why: connect_policy.h.
-bool settle(End &end) {
+// asked: Connect via chose this address.
+bool settle(End &end, bool asked) {
   set_phase(Phase::Settling);
   g_settling = true;
   Rx rx;
@@ -1233,7 +1244,7 @@ bool settle(End &end) {
       return fail("session desynchronised while reading the state burst: %u bad MACs in a row", (unsigned)kDesyncAfter);
     }
     const uint32_t now = millis();
-    const bool roll = may_roll(g_rolls, g_pending.count() != 0, g_was_dropped, now - g_dropped_at);
+    const bool roll = may_roll(g_rolls, g_pending.count() != 0, asked, g_was_dropped, now - g_dropped_at);
     if (settle_done(now - g_back_at, roll ? kSettleMinMs : 0, all_reported(), g_first_report_ms >= 0,
                     now - g_report_at)) {
       break;
@@ -1246,7 +1257,7 @@ bool settle(End &end) {
 
 // The network address lands on whichever unit answers first; a weak draw is dialled again
 // (akumap/esp32-casambi, connect_policy.h).
-bool gate(End &end) {
+bool gate(End &end, bool asked) {
   const int rssi = g_client->getRssi();
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -1254,7 +1265,7 @@ bool gate(End &end) {
   }
   const bool held = g_pending.count() != 0;
   const uint32_t since_drop = millis() - g_dropped_at;
-  if (should_roll(rssi, g_rolls, held, g_was_dropped, since_drop)) {
+  if (should_roll(rssi, g_rolls, held, asked, g_was_dropped, since_drop)) {
     g_rolls++;
     {
       std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -1267,7 +1278,9 @@ bool gate(End &end) {
     return false;
   }
   if (rssi == 0 || rssi >= kGateDbm) return true;
-  if (held) {
+  if (asked) {
+    logline("mesh", "accepted unit %u at %d dBm: asked from the page", g_info.unit, rssi);
+  } else if (held) {
     logline("mesh", "accepted unit %u at %d dBm: commands waiting", g_info.unit, rssi);
   } else if (g_rolls < kMaxRolls) {
     logline("mesh", "accepted unit %u at %d dBm: %us since the drop", g_info.unit, rssi, (unsigned)(since_drop / 1000));
@@ -1450,12 +1463,12 @@ void task(void *) {
     g_reply_written = false;
     g_lasting = false;
     End end = End::Failed;
-    if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) && settle(end) &&
-        gate(end)) {
+    if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) &&
+        settle(end, c.why == Why::Asked) && gate(end, c.why == Why::Asked)) {
       end = serve();
       if (g_surveying) end_survey();
       ended(end);
-      g_confirm.end_session([](const Sent &s) { group_done(s, true); });
+      g_confirm.end_session([](const Sent &s) { entry_gone(s, true); });
     }
     const uint32_t since_auth = millis() - g_back_at;
     const bool link_lost = g_link_lost;
@@ -1542,12 +1555,10 @@ void reconnect() { g_reconnect = true; }
 void survey() { g_survey = true; }
 
 bool connect_via(int16_t unit) {
-  {
-    std::lock_guard<std::mutex> hold(g_stats_lock);
-    if (!g_nodes.ask(g_adv, unit)) return false;
-    g_stats.node_failures = 0;
-  }
-  g_reconnect = true;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  if (!g_nodes.ask(g_adv, unit)) return false;
+  g_stats.node_failures = 0;
+  g_reconnect = true;  // under the lock: ordered against choose_target()'s dial
   return true;
 }
 

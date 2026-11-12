@@ -114,26 +114,33 @@ void test_every_unit_reported_ends_it_at_once() {
 }
 
 void test_the_roll_gate() {
-  TEST_ASSERT_TRUE(should_roll(-86, 0, false, false, 0));
-  TEST_ASSERT_FALSE(should_roll(-85, 0, false, false, 0));
-  TEST_ASSERT_FALSE(should_roll(0, 0, false, false, 0));
-  TEST_ASSERT_TRUE(should_roll(-97, 1, false, false, 0));
-  TEST_ASSERT_FALSE(should_roll(-97, 2, false, false, 0));
-  TEST_ASSERT_FALSE(should_roll(-97, 0, true, false, 0));
+  TEST_ASSERT_TRUE(should_roll(-86, 0, false, false, false, 0));
+  TEST_ASSERT_FALSE(should_roll(-85, 0, false, false, false, 0));
+  TEST_ASSERT_FALSE(should_roll(0, 0, false, false, false, 0));
+  TEST_ASSERT_TRUE(should_roll(-97, 1, false, false, false, 0));
+  TEST_ASSERT_FALSE(should_roll(-97, 2, false, false, false, 0));
+  TEST_ASSERT_FALSE(should_roll(-97, 0, true, false, false, 0));
+}
+
+// Connect via: the address asked for is the comparison, whatever its signal.
+void test_an_attempt_asked_from_the_page_never_rolls() {
+  TEST_ASSERT_FALSE(should_roll(-97, 0, false, true, false, 0));
+  TEST_ASSERT_FALSE(should_roll(-97, 0, false, true, true, 0));
 }
 
 void test_rolls_stop_8_s_after_a_drop() {
-  TEST_ASSERT_TRUE(should_roll(-90, 0, false, true, 7999));
-  TEST_ASSERT_FALSE(should_roll(-90, 0, false, true, 8000));
-  TEST_ASSERT_TRUE(should_roll(-90, 0, false, false, 0xFFFFFFFFu));
+  TEST_ASSERT_TRUE(should_roll(-90, 0, false, false, true, 7999));
+  TEST_ASSERT_FALSE(should_roll(-90, 0, false, false, true, 8000));
+  TEST_ASSERT_TRUE(should_roll(-90, 0, false, false, false, 0xFFFFFFFFu));
 }
 
 // The settle waits its 2 s only while the gate could still roll.
 void test_a_roll_is_possible_only_while_should_roll_could_say_yes() {
-  TEST_ASSERT_TRUE(may_roll(1, false, true, 7999));
-  TEST_ASSERT_FALSE(may_roll(2, false, false, 0));
-  TEST_ASSERT_FALSE(may_roll(0, true, false, 0));
-  TEST_ASSERT_FALSE(may_roll(0, false, true, 8000));
+  TEST_ASSERT_TRUE(may_roll(1, false, false, true, 7999));
+  TEST_ASSERT_FALSE(may_roll(2, false, false, false, 0));
+  TEST_ASSERT_FALSE(may_roll(0, true, false, false, 0));
+  TEST_ASSERT_FALSE(may_roll(0, false, true, false, 0));
+  TEST_ASSERT_FALSE(may_roll(0, false, false, true, 8000));
 }
 
 // --- which address to dial ----------------------------------------------------------------------
@@ -461,6 +468,7 @@ int main() {
   RUN_TEST(test_600_ms_of_quiet_after_a_report_ends_it);
   RUN_TEST(test_every_unit_reported_ends_it_at_once);
   RUN_TEST(test_the_roll_gate);
+  RUN_TEST(test_an_attempt_asked_from_the_page_never_rolls);
   RUN_TEST(test_rolls_stop_8_s_after_a_drop);
   RUN_TEST(test_a_roll_is_possible_only_while_should_roll_could_say_yes);
   RUN_TEST(test_what_makes_a_node_a_candidate);

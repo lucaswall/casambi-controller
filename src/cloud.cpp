@@ -258,7 +258,7 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
     doc["fixtures"].add(fixture);
   }
 
-  // ~11 KB: on the heap, not the loop task's 8 KB stack, and without throwing on a fragmented one.
+  // ~15 KB: on the heap, not the loop task's 8 KB stack, and without throwing on a fragmented one.
   std::unique_ptr<Network> check(new (std::nothrow) Network);
   if (!check) {
     snprintf(why, why_len, "no memory to check the network");

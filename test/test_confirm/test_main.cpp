@@ -103,11 +103,17 @@ void test_ages_survive_the_clock_rollover() {
   TEST_ASSERT_EQUAL_INT(1, expired);
 }
 
-void test_a_ninth_entry_drops_the_oldest() {
+// Handed over, not lost: its unit's local echo must not pass for a report once nothing awaits it.
+void test_a_ninth_entry_hands_over_the_oldest() {
   Confirmations c;
-  for (uint8_t i = 0; i < 9; i++) c.on_sent(bit(i), 0, 1000 + i, kOn, light(static_cast<uint8_t>(i + 1), true), none);
+  std::vector<Sent> gone;
+  for (uint8_t i = 0; i < 9; i++) {
+    c.on_sent(bit(i), 0, 1000 + i, kOn, light(static_cast<uint8_t>(i + 1), true), [&](const Sent &s) { gone.push_back(s); });
+  }
   TEST_ASSERT_EQUAL_UINT8(kConfirmSlots, c.count());
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().dropped);
+  TEST_ASSERT_EQUAL_UINT(1, gone.size());
+  TEST_ASSERT_EQUAL_HEX64(bit(0), gone[0].expect);
   TEST_ASSERT_FALSE(c.awaited(0));
   TEST_ASSERT_TRUE(c.awaited(8));
 }
@@ -130,9 +136,13 @@ void test_a_full_table_drops_a_single_unit_entry_before_any_group() {
   Confirmations c;
   c.on_sent(bit(0), 0, 1000, kOff, group(1, 1), none);
   for (uint8_t i = 1; i < kConfirmSlots; i++) c.on_sent(bit(i), 0, 1000 + i, kOn, light(i, true), none);
-  c.on_sent(bit(9), 0, 1100, kOn, light(9, true), none);
+  std::vector<Sent> gone;
+  c.on_sent(bit(9), 0, 1100, kOn, light(9, true), [&](const Sent &s) { gone.push_back(s); });
   TEST_ASSERT_EQUAL_UINT8(kConfirmSlots, c.count());
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().dropped);
+  TEST_ASSERT_EQUAL_UINT(1, gone.size());
+  TEST_ASSERT_EQUAL(Command::Kind::Light, gone[0].cmd.kind);
+  TEST_ASSERT_EQUAL_HEX64(bit(1), gone[0].expect);
   TEST_ASSERT_TRUE(c.awaited(0));
   TEST_ASSERT_FALSE(c.awaited(1));
   TEST_ASSERT_TRUE(c.awaited(9));
@@ -151,17 +161,21 @@ void test_a_table_of_groups_expires_its_oldest_at_once() {
   TEST_ASSERT_EQUAL_UINT32(1, c.counts().unconfirmed);
 }
 
-void test_a_session_end_hands_over_group_entries_only() {
+// Group entries carry their members' fallback; a unit entry, an echo nothing confirmed.
+void test_a_session_end_hands_over_every_entry() {
   Confirmations c;
   c.on_sent(bit(3), 0, 1000, kOn, light(4, true), none);
   c.on_sent(bit(5), bit(6), 1000, kOff, group(2, 9), none);
   std::vector<Sent> gone;
   c.end_session([&](const Sent &s) { gone.push_back(s); });
   TEST_ASSERT_EQUAL_UINT8(0, c.count());
-  TEST_ASSERT_EQUAL_UINT(1, gone.size());
-  TEST_ASSERT_EQUAL(Command::Kind::Group, gone[0].cmd.kind);
-  TEST_ASSERT_EQUAL_HEX64(bit(5), gone[0].expect);
-  TEST_ASSERT_EQUAL_UINT8(2, gone[0].tracked);
+  TEST_ASSERT_EQUAL_UINT(2, gone.size());
+  TEST_ASSERT_EQUAL(Command::Kind::Light, gone[0].cmd.kind);
+  TEST_ASSERT_EQUAL_HEX64(bit(3), gone[0].expect);
+  TEST_ASSERT_EQUAL(Command::Kind::Group, gone[1].cmd.kind);
+  TEST_ASSERT_EQUAL_HEX64(bit(5), gone[1].expect);
+  TEST_ASSERT_EQUAL_UINT8(2, gone[1].tracked);
+  TEST_ASSERT_EQUAL_UINT32(1, c.counts().unconfirmed);
   int expired = 0;
   c.expire(9000, [&](const Sent &) { expired++; });
   TEST_ASSERT_EQUAL_INT(0, expired);
@@ -220,11 +234,11 @@ int main() {
   RUN_TEST(test_a_noop_clears_on_any_report);
   RUN_TEST(test_expiry_hands_over_what_is_left);
   RUN_TEST(test_ages_survive_the_clock_rollover);
-  RUN_TEST(test_a_ninth_entry_drops_the_oldest);
+  RUN_TEST(test_a_ninth_entry_hands_over_the_oldest);
   RUN_TEST(test_a_newer_command_replaces_the_older_expectation);
   RUN_TEST(test_a_full_table_drops_a_single_unit_entry_before_any_group);
   RUN_TEST(test_a_table_of_groups_expires_its_oldest_at_once);
-  RUN_TEST(test_a_session_end_hands_over_group_entries_only);
+  RUN_TEST(test_a_session_end_hands_over_every_entry);
   RUN_TEST(test_the_fallback_leaves_members_to_newer_commands_and_scenes);
   RUN_TEST(test_what_is_tracked_and_how);
   return UNITY_END();
