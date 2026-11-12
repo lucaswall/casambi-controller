@@ -21,13 +21,13 @@ void test_arrival_order_is_kept() {
   q.push(scene(11, 110));
   q.push(light(2, -1, false, 120));
   Command c{};
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL_UINT8(1, c.id);
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL(Command::Kind::Scene, c.kind);
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL_UINT8(2, c.id);
-  TEST_ASSERT_FALSE(q.pop(200, c));
+  TEST_ASSERT_FALSE(q.pop(200, 200, c));
 }
 
 void test_the_latest_command_per_light_replaces_the_earlier() {
@@ -37,9 +37,9 @@ void test_the_latest_command_per_light_replaces_the_earlier() {
   q.push(light(1, -1, false, 110));
   TEST_ASSERT_EQUAL_UINT8(2, q.count());
   Command c{};
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL_INT8(0, c.channel);
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_FALSE(c.light.on);
 }
 
@@ -55,16 +55,68 @@ void test_stale_commands_are_dropped() {
   q.push(light(1, -1, true, 1000));
   q.push(light(2, -1, true, 9000));
   Command c{};
-  TEST_ASSERT_TRUE(q.pop(1000 + kPendingMaxAgeMs + 1, c));
+  const uint32_t now = 1000 + kPendingMaxAgeMs + 1;
+  TEST_ASSERT_TRUE(q.pop(now, now, c));
   TEST_ASSERT_EQUAL_UINT8(2, c.id);
   TEST_ASSERT_EQUAL_UINT32(1, q.dropped());
+}
+
+// The settle after a reconnect and the commands ahead of it must not eat into a held command's 15 s.
+void test_a_held_command_is_judged_when_the_link_came_back() {
+  PendingCommands q;
+  q.push(light(1, -1, true, 1000));
+  Command c{};
+  const uint32_t back = 1000 + 14000;
+  TEST_ASSERT_TRUE(q.pop(back + 3000, back, c));
+  TEST_ASSERT_EQUAL_UINT8(1, c.id);
+
+  q.push(light(2, -1, true, 1000));
+  const uint32_t late = 1000 + kPendingMaxAgeMs + 1;
+  TEST_ASSERT_FALSE(q.pop(late, late, c));
+  TEST_ASSERT_EQUAL_UINT32(1, q.dropped());
+}
+
+void test_a_command_that_arrived_after_the_link_came_back_is_judged_now() {
+  PendingCommands q;
+  q.push(light(1, -1, true, 5000));
+  Command c{};
+  TEST_ASSERT_FALSE(q.pop(5000 + kPendingMaxAgeMs + 1, 1000, c));
+  const uint32_t month = 30u * 24 * 3600 * 1000;  // a session past half the millis() range
+  q.push(light(2, -1, true, 1000 + month));
+  TEST_ASSERT_TRUE(q.pop(1000 + month + 10, 1000, c));
+}
+
+// A scene then a light command for one of its lights: a failed write must not swap them.
+void test_a_failed_command_goes_back_ahead_of_newer_ones() {
+  PendingCommands q;
+  q.push(scene(11, 100));
+  q.push(light(5, -1, false, 110));
+  Command c{};
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
+  q.requeue(c);
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
+  TEST_ASSERT_EQUAL(Command::Kind::Scene, c.kind);
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
+  TEST_ASSERT_EQUAL_UINT8(5, c.id);
+  TEST_ASSERT_FALSE(c.light.on);
+}
+
+void test_requeue_into_a_full_queue_drops_the_oldest() {
+  PendingCommands q;
+  for (uint8_t i = 0; i < kPendingCommands; i++) q.push(light(i, -1, true, 100));
+  q.requeue(light(99, -1, true, 90));
+  TEST_ASSERT_EQUAL_UINT8(kPendingCommands, q.count());
+  TEST_ASSERT_EQUAL_UINT32(1, q.dropped());
+  Command c{};
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
+  TEST_ASSERT_EQUAL_UINT8(0, c.id);
 }
 
 void test_ages_survive_the_millis_rollover() {
   PendingCommands q;
   q.push(light(1, -1, true, 0xFFFFF000u));
   Command c{};
-  TEST_ASSERT_TRUE(q.pop(0x00000100u, c));
+  TEST_ASSERT_TRUE(q.pop(0x00000100u, 0x00000100u, c));
 }
 
 void test_full_queue_drops_the_oldest_and_counts_it() {
@@ -73,7 +125,7 @@ void test_full_queue_drops_the_oldest_and_counts_it() {
   TEST_ASSERT_EQUAL_UINT8(kPendingCommands, q.count());
   TEST_ASSERT_EQUAL_UINT32(3, q.dropped());
   Command c{};
-  TEST_ASSERT_TRUE(q.pop(200, c));
+  TEST_ASSERT_TRUE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL_UINT8(3, c.id);
 }
 
@@ -83,10 +135,10 @@ void test_a_whole_house_burst_fits() {
   for (uint8_t i = 0; i < 29; i++) q.push(light(i, -1, false, 100 + i));
   Command c{};
   for (uint8_t i = 0; i < 29; i++) {
-    TEST_ASSERT_TRUE(q.pop(200, c));
+    TEST_ASSERT_TRUE(q.pop(200, 200, c));
     TEST_ASSERT_EQUAL_UINT8(i, c.id);
   }
-  TEST_ASSERT_FALSE(q.pop(200, c));
+  TEST_ASSERT_FALSE(q.pop(200, 200, c));
   TEST_ASSERT_EQUAL_UINT32(0, q.dropped());
 }
 
@@ -96,6 +148,10 @@ int main() {
   RUN_TEST(test_the_latest_command_per_light_replaces_the_earlier);
   RUN_TEST(test_repeated_scenes_are_all_kept);
   RUN_TEST(test_stale_commands_are_dropped);
+  RUN_TEST(test_a_held_command_is_judged_when_the_link_came_back);
+  RUN_TEST(test_a_command_that_arrived_after_the_link_came_back_is_judged_now);
+  RUN_TEST(test_a_failed_command_goes_back_ahead_of_newer_ones);
+  RUN_TEST(test_requeue_into_a_full_queue_drops_the_oldest);
   RUN_TEST(test_ages_survive_the_millis_rollover);
   RUN_TEST(test_full_queue_drops_the_oldest_and_counts_it);
   RUN_TEST(test_a_whole_house_burst_fits);

@@ -129,8 +129,8 @@ static void check_cloud() {
   const uint32_t started = millis();
   JsonDocument doc;
   char why[160] = "";
-  const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded ? network.revision : 0, doc,
-                                       why, sizeof why);
+  const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded ? network.revision : 0,
+                                       network_loaded ? network.id : "", doc, why, sizeof why);
   // The fetch is the deepest the loop task's 8 KB stack goes, and TLS needs one large block.
   logline("cloud", "took %u ms; largest free block %u B, loop stack never below %u B free",
           (unsigned)(millis() - started), (unsigned)ESP.getMaxAllocHeap(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
@@ -170,19 +170,30 @@ static void check_cloud() {
 }
 
 // The core accepts every OTA image before setup() unless told to wait. Waiting, the bootloader
-// goes back to the previous image if this one restarts before keep_image().
+// goes back to the previous image if this one restarts before it is kept.
 extern "C" bool verifyRollbackLater() { return true; }
 
-// Kept once it can take the next OTA, its handshake crypto works, and it has lasted.
-static void keep_image() {
-  if (image_kept || !p256_ok || !net::ota_ready() || millis() < kProbationMs) return;
+static void keep_running_image(const char *why) {
   image_kept = true;
   esp_ota_img_states_t state;
   if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
       state == ESP_OTA_IMG_PENDING_VERIFY) {
     esp_ota_mark_app_valid_cancel_rollback();
-    logline("ota", "the new image is kept; no rollback from here");
+    logline("ota", "the new image is kept (%s); no rollback from here", why);
   }
+}
+
+// Kept once it can take the next OTA, its handshake crypto works, and it has lasted.
+static void keep_image() {
+  if (image_kept || !p256_ok || !net::ota_ready() || millis() < kProbationMs) return;
+  keep_running_image("it has lasted");
+}
+
+// An upload overwrites the other slot, the image a rollback would go back to, so the running one
+// becomes the fallback; it has just shown it can take an OTA. Runs before any flash is written.
+static void ota_starting() {
+  if (!image_kept) keep_running_image("an OTA is starting");
+  mesh::pause();
 }
 
 static void led() {
@@ -222,7 +233,7 @@ void setup() {
              (unsigned)network.revision);
   }
 
-  net::begin(kHostname, WIFI_SSID, WIFI_PASSWORD, OTA_PASSWORD, [] { mesh::pause(); });
+  net::begin(kHostname, WIFI_SSID, WIFI_PASSWORD, OTA_PASSWORD, ota_starting);
   web::begin(kHostname, build_stamp(), &network, {reset_reason, cloud_status, cloud_age_s, refresh_network});
   ha_mqtt::begin(MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD, build_stamp(), kHostname, &network);
   start_mesh();

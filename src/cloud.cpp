@@ -156,8 +156,8 @@ void say(NetworkClientSecure &tls, char *why, size_t len, const char *what, int 
 
 }  // namespace
 
-Result fetch(const char *address, const char *password, uint32_t revision, JsonDocument &doc, char *why,
-             size_t why_len) {
+Result fetch(const char *address, const char *password, uint32_t revision, const char *held_id, JsonDocument &doc,
+             char *why, size_t why_len) {
   char uuid[13] = "";
   size_t n = 0;
   for (const char *p = address; *p && n < 12; p++) {
@@ -187,6 +187,11 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
   if (!id[0]) {
     snprintf(why, why_len, "network lookup answered without an id");
     return Result::Failed;
+  }
+  // The address now names another network: its revision can match the one held and answer UPTODATE.
+  if (revision != 0 && strcmp(held_id, id) != 0) {
+    logerror("cloud", "the stored network is not the one at this address; downloading it whole");
+    revision = 0;
   }
 
   JsonDocument login;
@@ -257,6 +262,8 @@ Result fetch(const char *address, const char *password, uint32_t revision, JsonD
     snprintf(why, why_len, "the downloaded network is unusable: %s", bad);
     return Result::Failed;
   }
+  // Stored as the id compared above, whatever form the answer gives its own.
+  doc["network"]["id"] = id;
   return Result::Updated;
 }
 

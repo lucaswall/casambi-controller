@@ -58,7 +58,9 @@ off, and every third failure scans first. After a longer session the board recon
 Once the board is mounted, `make ota` is the only way to update it, so a bad image must not need
 a ladder. An image flashed over WiFi is on probation until it has run a minute with WiFi up, the
 OTA listener armed and the P-256 self-test passed; if it restarts before that, the bootloader goes
-back to the previous image. An upload that fails part-way reboots the board on the image it had.
+back to the previous image. An upload taken during the probation keeps the running image first: it
+overwrites the previous one, and the running image has just shown it can take an OTA. An upload
+that fails part-way reboots the board on the image it had.
 A changed network also means a reboot, so with a network stored the board leaves the cloud alone
 until the image is kept. Once the mesh task runs, it and the main loop watch each other: either
 one stalling (the mesh task for 2 minutes, the loop for 3) restarts the board, printing why on the

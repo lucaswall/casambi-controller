@@ -42,18 +42,34 @@ class PendingCommands {
     slots_[count_++] = c;
   }
 
-  // The oldest command still fresh at `now`, in arrival order; stale ones are discarded.
-  bool pop(uint32_t now, Command &out) {
+  // The oldest fresh command, in arrival order; stale ones are discarded. One that was waiting when
+  // the link came back (`back`) is judged at that moment, not after the settle and the commands
+  // ahead of it; one that arrived since is judged at `now`.
+  bool pop(uint32_t now, uint32_t back, Command &out) {
     while (count_ > 0) {
       const Command c = slots_[0];
       remove(0);
-      if (!elapsed(now, c.at_ms, kPendingMaxAgeMs)) {
+      // As ages: a signed difference of the two stamps flips in a session past 24.8 days.
+      const bool waited = now - c.at_ms > now - back;
+      if (!elapsed(waited ? back : now, c.at_ms, kPendingMaxAgeMs)) {
         out = c;
         return true;
       }
       dropped_++;
     }
     return false;
+  }
+
+  // A command whose write failed goes back where it came from, ahead of everything that arrived
+  // after it: a scene and then a light command for one of its lights must not run swapped.
+  void requeue(const Command &c) {
+    if (count_ == kPendingCommands) {  // it is the oldest
+      dropped_++;
+      return;
+    }
+    for (uint8_t j = count_; j > 0; j--) slots_[j] = slots_[j - 1];
+    slots_[0] = c;
+    count_++;
   }
 
   uint8_t count() const { return count_; }

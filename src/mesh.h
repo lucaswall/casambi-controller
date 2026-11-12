@@ -31,7 +31,7 @@ struct Stats {
   uint32_t failures;        // attempts that never reached ready
   int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
   int32_t link_rssi;        // the live connection, 0 while down
-  int32_t gateway_unit;     // the unit serving the session, from the handshake; -1 unknown
+  int32_t gateway_unit = -1;  // the unit serving the session, from the handshake; -1 unknown
   uint32_t session_ms;      // how long the current session has been ready, 0 while down
   uint32_t valid_rx_age_ms;  // since the last packet that passed its MAC, 0 while down
   uint32_t longest_session_ms;

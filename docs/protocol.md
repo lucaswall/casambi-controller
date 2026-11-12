@@ -34,6 +34,8 @@ A fetch gets 90 s in all, and one still running then fails like any other: the m
 for it, and a loop held for three minutes restarts the board.
 A full answer at the revision already held counts as up to date, where casambi-bt goes by the
 `UPTODATE` status alone: loading it means a reboot, and the same answer after it would be a loop.
+A held network whose id is not the one the address looks up (the address now names another
+network) is downloaded whole, whatever its revision; the document keeps the looked-up id.
 A fixture type the cloud answers 404 for, or one beyond what the model holds, leaves its units
 without a light; any other fixture failure fails the whole fetch, so the gap is never stored.
 

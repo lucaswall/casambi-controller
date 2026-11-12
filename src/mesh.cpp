@@ -119,6 +119,7 @@ bool g_was_dropped = false;
 uint32_t g_last_rssi = 0;
 uint32_t g_logged_requests = 0;
 uint32_t g_logged_overflow = 0;
+uint32_t g_logged_dropped = 0;
 bool g_scanned = false;
 bool g_surveying = false;
 bool g_switch_logged = false;
@@ -258,9 +259,16 @@ void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
 void absorb_commands() {
   Command c;
   while (xQueueReceive(g_cmd, &c, 0) == pdTRUE) g_pending.push(c);
-  std::lock_guard<std::mutex> hold(g_stats_lock);
-  g_stats.pending = g_pending.count();
-  g_stats.pending_dropped = g_pending.dropped();
+  const uint32_t dropped = g_pending.dropped();
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.pending = g_pending.count();
+    g_stats.pending_dropped = dropped;
+  }
+  if (dropped != g_logged_dropped) {
+    logerror("mesh", "%u held commands expired or were pushed out", (unsigned)(dropped - g_logged_dropped));
+    g_logged_dropped = dropped;
+  }
 }
 
 // Waits, keeping the heartbeat, the command queue and the stop requests alive.
@@ -346,8 +354,6 @@ void end_survey() {
   set_surveying(false);
 }
 
-// No absorb_commands() between tries: a newer command for the same light would be overtaken by
-// this one when the caller puts it back.
 bool write(const uint8_t *data, size_t len) {
   const bool response = g_chr->canWrite();
   for (uint8_t i = 0; i < kTries && !g_link_lost; i++) {
@@ -632,14 +638,17 @@ End serve() {
   g_ready_since = millis();
   g_last_valid_rx = g_ready_since.load();  // the authentication answer
   g_bad_in_row = 0;
-  g_ready = true;
+  const int rssi = g_client->getRssi();
   Stats s;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.sessions++;
+    // Before ready: the bridge state Home Assistant gets on the link's up edge carries it.
+    g_stats.link_rssi = rssi;
     if (g_was_dropped) g_stats.last_reconnect_ms = millis() - g_dropped_at;
     s = g_stats;
   }
+  g_ready = true;
   logline("mesh", "ready: interval %ums, timeout %ums, mtu %u%s", (unsigned)(s.interval_us / 1000),
           (unsigned)s.supervision_ms, s.mtu, g_was_dropped ? ", after a drop" : "");
   if (g_was_dropped) logline("mesh", "back %ums after the drop", (unsigned)s.last_reconnect_ms);
@@ -670,8 +679,8 @@ End serve() {
       while (xQueueReceive(g_rx, &rx, 0) == pdTRUE) handle(rx);
     }
     Command c;
-    if (!g_link_lost && g_pending.pop(millis(), c) && !execute(c)) {
-      g_pending.push(c);
+    if (!g_link_lost && g_pending.pop(millis(), g_ready_since, c) && !execute(c)) {
+      g_pending.requeue(c);
       return g_link_lost ? End::Dropped : End::WriteFailed;
     }
     if (elapsed(millis(), g_last_rssi, kRssiEveryMs)) {
@@ -775,7 +784,6 @@ const char *phase_name(Phase p) {
 void begin(Network *network, const uint8_t address[6]) {
   g_net = network;
   memcpy(g_address, address, 6);
-  g_stats.gateway_unit = -1;
   g_loop_beat = millis();  // called from the loop, possibly after a long cloud fetch
   g_rx = xQueueCreate(kRxDepth, sizeof(Rx));
   g_cmd = xQueueCreate(kCmdDepth, sizeof(Command));
