@@ -11,6 +11,7 @@
 #include <esp_idf_version.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <sys/time.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -1365,6 +1366,22 @@ void probe_link() {
   reply_json(202, true, "probing", text);
 }
 
+// The board's own clocks, read at once and sent without building a document, for measuring the
+// crystal against an accurate clock elsewhere: the radio's frequency comes from the same crystal,
+// so the drift in ppm is its frequency error in ppm.
+void send_clock() {
+  const int64_t up = esp_timer_get_time();
+  timeval tv;
+  gettimeofday(&tv, nullptr);
+  const bool synced = net::clock_trusted();
+  char body[160];
+  snprintf(body, sizeof body, "{\"uptime_us\":%lld,\"unix_us\":%s%lld,\"chip_c\":%.1f}", static_cast<long long>(up),
+           synced ? "" : "null,\"unsynced_us\":",
+           static_cast<long long>(tv.tv_sec) * 1000000LL + tv.tv_usec, temperatureRead());
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", body);
+}
+
 // Radio settings for testing what linking depends on; any subset, each 0 or 1.
 void set_radio() {
   if (!same_origin()) return;
@@ -1447,6 +1464,7 @@ void start() {
   route("/api/network", HTTP_GET, send_network);
   route("/api/commands", HTTP_GET, send_commands);
   route("/api/log", HTTP_GET, send_log_json);
+  route("/api/clock", HTTP_GET, send_clock);
   route("/api/debug", HTTP_GET, send_debug);
   route("/log", HTTP_GET, [] { send_log(false); });
   route("/errors", HTTP_GET, [] { send_log(true); });

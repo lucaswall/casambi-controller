@@ -880,6 +880,38 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
     }
    }
   },
+  "/api/clock": {
+   "get": {
+    "summary": "The board's microsecond timer (uptime_us), its wall clock (unix_us, null until NTP has answered, with unsynced_us then) and the chip temperature (chip_c, the ESP32's internal sensor: relative, not calibrated). Sampled against an accurate clock with the shortest round trips, the timer's drift in ppm is the crystal's error, which the radio's frequency shares",
+    "responses": {
+     "200": {
+      "description": "The clocks",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "uptime_us": {
+           "type": "integer"
+          },
+          "unix_us": {
+           "type": "integer",
+           "nullable": true
+          },
+          "unsynced_us": {
+           "type": "integer"
+          },
+          "chip_c": {
+           "type": "number"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/refresh": {
    "post": {
     "summary": "Check the network in the Casambi cloud. A TLS session needs heap that Bluetooth holds: without enough beside it, the board reboots and checks before Bluetooth starts. A changed network reboots the board to load it.",

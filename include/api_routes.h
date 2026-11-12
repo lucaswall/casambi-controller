@@ -20,6 +20,7 @@ inline constexpr ApiRoute kApiRoutes[] = {
     {"GET", "/api/commands", "recent commands and what became of each; ?ticket=N for one"},
     {"GET", "/api/log", "the log as JSON; ?since=N for newer lines, ?errors=1 for the fault ring"},
     {"GET", "/api/debug", "everything in one document, for a bug report"},
+    {"GET", "/api/clock", "the board's clocks in microseconds and the chip temperature, for measuring the crystal"},
     {"GET", "/log", "the log as text"},
     {"GET", "/errors", "the fault ring as text"},
     {"POST", "/api/light", "switch or dim a light: id, state=on|off, brightness 0-255, ch"},

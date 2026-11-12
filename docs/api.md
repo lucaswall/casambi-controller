@@ -42,6 +42,7 @@ them and `src/web.cpp` to the same list of routes.
 | `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
 | `GET /api/log` | The log as JSON lines; `?since=N` for newer lines only; `?errors=1` for the fault ring |
 | `GET /api/debug` | Everything in one document, for a bug report (below) |
+| `GET /api/clock` | The board's microsecond timer, wall clock and chip temperature, for measuring the crystal (below) |
 | `GET /log`, `GET /errors` | The same rings as plain text |
 
 `/api/status` is built and sent a part at a time, like the debug document: a part that ran out
@@ -161,6 +162,14 @@ address until about six connection intervals have passed; one that missed it kee
 With `interval_min=interval_max=800` (1 s) the pause is about 6 s; at 3200 (4 s) this
 controller sent no request at all. Watch the network address:
 a unit keeps advertising its own address while connected, but not the network's.
+
+### The crystal
+
+`GET /api/clock` answers at once with `uptime_us` (the board's timer), `unix_us` (its wall clock,
+`null` until NTP has answered) and `chip_c` (the internal temperature sensor: relative, not
+calibrated). The timer and the radio both run from the 40 MHz crystal, so sampled against an
+accurate clock, keeping the shortest round trips, the timer's drift in ppm is the radio's
+frequency error in ppm (1 ppm is 2.4 kHz at 2.4 GHz).
 
 ### Test settings
 
