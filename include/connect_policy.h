@@ -28,6 +28,7 @@ struct Attempt {
   bool link_lost;  // the radio dropped the link under it
   bool timed_out;  // with a supervision timeout (0x208)
   bool form_locked;
+  bool never_linked;  // the connection request went out and no link formed (0x3e)
 };
 
 inline bool backs_off(End end, bool lasting) { return end != End::Asked && end != End::Rolled && !lasting; }
@@ -102,6 +103,10 @@ constexpr uint8_t kNodeAdvertLen = 23;  // the official app's node branch reads 
 constexpr uint32_t kCoolMs = 300000;
 constexpr int kStrongerDb = 6;
 constexpr uint8_t kFallbackAfter = 2;  // failed node attempts in a row before the network address
+// On hardware, from one spot: the unit that carried every session linked on about half its dials,
+// the rest on almost none (0x3e, "the connection was never established", whatever the parameters).
+// A link that has lasted through a target is kept through this many such dials in a row.
+constexpr uint8_t kProvenMisses = 3;
 constexpr int16_t kNoUnit = -2;
 
 struct UnitSet {
@@ -169,6 +174,7 @@ class NodePolicy {
   struct Outcome {
     bool cooled;
     bool fell_back;
+    bool kept;  // the last lasting target, after a dial that never linked
   };
 
   // Battery units do not repeat (Casambi's installer guide), and a unit without a light is not
@@ -268,8 +274,16 @@ class NodePolicy {
       recheck_at_ = now;
     }
     if (a.end == End::Asked || a.lasting) return o;
+    const bool on_sticky = has_sticky_ && same(target_, sticky_);
+    if (on_sticky && a.never_linked && ++sticky_misses_ < kProvenMisses) {
+      o.kept = true;
+      return o;
+    }
     const bool counted = a.end != End::Rolled && a.end != End::Refused;
-    if (counted && has_sticky_ && same(target_, sticky_)) has_sticky_ = false;
+    if (counted && on_sticky) {
+      has_sticky_ = false;
+      sticky_misses_ = 0;
+    }
     if (target_.unit < 0) {
       if (a.end != End::Rolled && failures_ >= kFallbackAfter) failures_ = 0;  // the nodes again
       return o;
@@ -285,6 +299,7 @@ class NodePolicy {
   void on_lasting() {
     failures_ = 0;
     recheck_ = false;
+    sticky_misses_ = 0;
     if (!dialled_) return;
     sticky_ = target_;
     has_sticky_ = true;
@@ -300,6 +315,7 @@ class NodePolicy {
 
   const Via &target() const { return target_; }
   uint8_t node_failures() const { return failures_; }
+  uint8_t sticky_misses() const { return sticky_misses_; }
 
  private:
   struct Cool {
@@ -363,6 +379,7 @@ class NodePolicy {
   uint32_t recheck_at_ = 0;
   int16_t forced_ = kNoUnit;
   uint8_t failures_ = 0;
+  uint8_t sticky_misses_ = 0;  // dials in a row through the last lasting target that never linked
 };
 
 }  // namespace casambi

@@ -39,7 +39,9 @@ constexpr uint32_t kSurveyMs = 10000;
 constexpr uint16_t kSurveyIntervalMs = 300;
 constexpr uint16_t kSurveyWindowMs = 30;
 constexpr uint32_t kConnectTimeoutMs = 8000;
-constexpr uint8_t kConnectRetries = 2;  // NimBLE's own redials after a 0x3e, its default
+// NimBLE's own redials after a 0x3e, the attempt's connection request again at once: on hardware a
+// unit that links at all linked on about one dial in four.
+constexpr uint8_t kConnectRetries = 4;
 // Each handshake step. casambi-bt allows 15 s; a healthy gateway answers in well under one.
 constexpr uint32_t kStepTimeoutMs = 10000;
 // What the controller asks for, in the units the controller speaks (1.25 ms, 1.25 ms, events,
@@ -131,6 +133,7 @@ uint8_t g_origin = 1;
 PendingCommands g_pending;
 LinkPolicy g_policy;
 bool g_reply_written = false;
+bool g_never_linked = false;  // this attempt's connection request went out and no link formed
 const char *g_kex_why = "";  // what a flip of the key-exchange form names, after a failed step
 char g_why[160];             // what ended the attempt, for a cool-down's log line
 int16_t g_via_unit = kNoUnit;
@@ -818,6 +821,7 @@ bool connect(const Via &via) {
   // casambi-bt-hass#41, "Handle: 9" in #94).
   if (!g_client->connect(target, true, false, true)) {
     const int err = g_client->getLastError();
+    g_never_linked = err == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT);
     return fail("connect failed (0x%x) after %ums: %s", err, (unsigned)(millis() - start), error_name(err));
   }
   NimBLERemoteService *svc = g_client->getService(NimBLEUUID(kServiceUuid));
@@ -1666,11 +1670,19 @@ void flipped(End end, uint32_t since_auth) {
 void after_nodes(const Attempt &a) {
   int16_t unit;
   NodePolicy::Outcome o;
+  uint8_t misses;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     unit = g_nodes.target().unit;
     o = g_nodes.after_attempt(a, millis());
+    misses = g_nodes.sticky_misses();
     g_stats.node_failures = g_nodes.node_failures();
+  }
+  if (o.kept) {
+    char what[32] = "the network address";
+    if (unit >= 0) snprintf(what, sizeof what, "unit %d's own address", unit);
+    logline("mesh", "%s kept: it carried a lasting session, and %u of %u dials in a row have not linked", what,
+            misses, kProvenMisses);
   }
   if (o.cooled) logline("mesh", "unit %d's own address cooled for %u min: %s", unit, (unsigned)(kCoolMs / 60000), g_why);
   if (o.fell_back) logline("mesh", "%u node attempts failed: back to the network address", kFallbackAfter);
@@ -1769,6 +1781,7 @@ void task(void *) {
     const bool rescan = listen || !c.any ||
                         (c.why != Why::Asked && (g_timed_out || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0)));
     g_reply_written = false;
+    g_never_linked = false;
     g_lasting = false;
     End end = End::Failed;
     if ((!rescan || scan(listen || !g_scanned, active)) && !g_pause && choose_target(c) && connect(c.via) && handshake(end) &&
@@ -1782,7 +1795,7 @@ void task(void *) {
     const bool link_lost = g_link_lost;
     g_timed_out = link_lost && g_disconnect_reason == 0x208;
     hang_up();
-    const Attempt attempt{g_reply_written, end, g_lasting, link_lost, g_timed_out, g_policy.locked()};
+    const Attempt attempt{g_reply_written, end, g_lasting, link_lost, g_timed_out, g_policy.locked(), g_never_linked};
     after_nodes(attempt);
     if (g_policy.after_attempt(attempt)) flipped(end, since_auth);
     const bool backoff = backs_off(end, g_lasting);
@@ -1858,6 +1871,7 @@ void begin(Network *network, const uint8_t address[6]) {
   g_client = NimBLEDevice::createClient();
   g_client->setClientCallbacks(&g_client_callbacks, false);
   g_client->setConnectTimeout(kConnectTimeoutMs);
+  g_client->setConnectRetries(kConnectRetries);
   xTaskCreatePinnedToCore(task, "mesh", kStackBytes, nullptr, kPriority, &g_task, kCore);
   logline("mesh", "started: interval %u-%ums, supervision %ums asked, tx %d dBm", kIntervalMin * 5 / 4,
           kIntervalMax * 5 / 4, kSupervision * 10, kTxPowerDbm);

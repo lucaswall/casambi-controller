@@ -398,6 +398,60 @@ void test_a_failure_through_the_last_target_ends_its_claim() {
   TEST_ASSERT_EQUAL(Why::NoNode, choose().why);
 }
 
+static const Attempt kNeverLinked{false, End::Failed, false, false, false, true, true};
+
+void test_a_proven_target_survives_two_dials_that_never_link() {
+  lights_for_units_1_to_20();
+  node(1, 7, -60);
+  lasting_session_through();
+  for (uint8_t i = 1; i < kProvenMisses; i++) {
+    const NodePolicy::Outcome o = attempt(kNeverLinked);
+    TEST_ASSERT_TRUE(o.kept);
+    TEST_ASSERT_FALSE(o.cooled);
+    TEST_ASSERT_EQUAL_UINT8(0, nodes.node_failures());
+    TEST_ASSERT_EQUAL_UINT8(i, nodes.sticky_misses());
+    TEST_ASSERT_EQUAL(Why::Sticky, choose().why);
+  }
+  const NodePolicy::Outcome o = attempt(kNeverLinked);
+  TEST_ASSERT_FALSE(o.kept);
+  TEST_ASSERT_TRUE(o.cooled);
+  TEST_ASSERT_EQUAL_UINT8(1, nodes.node_failures());
+  TEST_ASSERT_EQUAL_UINT8(0, nodes.sticky_misses());
+  TEST_ASSERT_FALSE(choose().any);  // its only node cooled, no network address heard
+}
+
+void test_a_dial_that_never_links_cools_a_unit_not_yet_proven() {
+  lights_for_units_1_to_20();
+  node(1, 7, -60);
+  const NodePolicy::Outcome o = attempt(kNeverLinked);
+  TEST_ASSERT_FALSE(o.kept);
+  TEST_ASSERT_TRUE(o.cooled);
+}
+
+void test_a_lasting_session_clears_the_misses() {
+  lights_for_units_1_to_20();
+  node(1, 7, -60);
+  lasting_session_through();
+  attempt(kNeverLinked);
+  attempt(kNeverLinked);
+  lasting_session_through();
+  TEST_ASSERT_EQUAL_UINT8(0, nodes.sticky_misses());
+  TEST_ASSERT_TRUE(attempt(kNeverLinked).kept);
+  TEST_ASSERT_TRUE(attempt(kNeverLinked).kept);
+  TEST_ASSERT_EQUAL(Why::Sticky, choose().why);
+}
+
+void test_any_other_failure_through_a_proven_target_ends_its_claim() {
+  lights_for_units_1_to_20();
+  node(1, 7, -60);
+  lasting_session_through();
+  TEST_ASSERT_TRUE(attempt(kNeverLinked).kept);
+  const NodePolicy::Outcome o = attempt(failed(End::Failed));  // linked, then failed later on
+  TEST_ASSERT_FALSE(o.kept);
+  TEST_ASSERT_TRUE(o.cooled);
+  TEST_ASSERT_EQUAL_UINT8(0, nodes.sticky_misses());
+}
+
 void test_a_cool_down_ends_across_the_clock_rollover() {
   lights_for_units_1_to_20();
   const uint32_t at = UINT32_MAX - 1000;
@@ -483,6 +537,10 @@ int main() {
   RUN_TEST(test_what_cools_and_counts);
   RUN_TEST(test_a_failed_network_attempt_in_the_fallback_tries_the_nodes_again);
   RUN_TEST(test_a_failure_through_the_last_target_ends_its_claim);
+  RUN_TEST(test_a_proven_target_survives_two_dials_that_never_link);
+  RUN_TEST(test_a_dial_that_never_links_cools_a_unit_not_yet_proven);
+  RUN_TEST(test_a_lasting_session_clears_the_misses);
+  RUN_TEST(test_any_other_failure_through_a_proven_target_ends_its_claim);
   RUN_TEST(test_a_cool_down_ends_across_the_clock_rollover);
   RUN_TEST(test_a_full_cool_down_list_gives_up_the_one_ending_first);
   RUN_TEST(test_a_unit_answering_for_another_is_distrusted);
