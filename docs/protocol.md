@@ -1,10 +1,11 @@
 # Casambi Evolution, as this firmware speaks it
 
 Casambi publishes no protocol. This is the casambi-bt library's reverse engineering
-(github.com/lkempf/casambi-bt, version 0.4.0b5), restated as implemented here, with the
-differences other public evidence supports listed at the end. Every byte layout below is pinned
-by a test whose expected values came from running that library's code or from the evidence that
-list names.
+(github.com/lkempf/casambi-bt, version 0.4.0b5), extended by the public evidence listed under
+"State of the art" at the end: the official Android app as decompiled in the rankjie fork,
+implementations tested on hardware, Casambi's own documentation, and field logs. Every byte
+layout below is pinned by a test whose expected values came from running that library's code or
+from the evidence that table names.
 
 ## The network
 
@@ -143,7 +144,7 @@ Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
 - flags: `lifetime << 11 | payload length`, lifetime 5 as casambi-bt sends it (the Android app
   reads it as seconds the mesh keeps re-flooding the op)
 - age: 10 ms ticks, 0 when sent
-- origin: 1..255, high byte 0, continuing across sessions (defensive; see the differences)
+- origin: 1..255, high byte 0, continuing across sessions (defensive; see "State of the art")
 - target: `id << 8 | kind` — unit 1, group 2, scene 4; `0` is every unit
 
 | What | Opcode | Payload |
@@ -201,32 +202,86 @@ so dimmer 200 over overheat `10` is `22 03`. A command that changes one control 
 control's bits and sends the whole state, so read-only and unknown fields survive it.
 
 An Xpress's 3-byte state is an 8-bit read-only battery byte and a 16-bit revision. The battery byte
-reads as the official app reads it (provisional, see the differences): 0 is no reading, 1 to 100 a
-percentage, and anything above is clamped to 169–203 and looked up in an 11-step curve,
+reads as the official app reads it (provisional, see "State of the art"): 0 is no reading, 1 to
+100 a percentage, and anything above is clamped to 169–203 and looked up in an 11-step curve,
 `100 96 88 79 68 57 46 35 24 12 1` at index `round((203 − v) / 3.4)`.
 
-## Differences from casambi-bt
+## State of the art
 
-Where this board departs from casambi-bt 0.4.0b5, and on what evidence. The rules for adding one
-are in `docs/code-standards.md`.
+Where this board departs from casambi-bt 0.4.0b5, and on what evidence. A difference in the bytes
+sent to the mesh, or in the address dialled, is either proven on hardware by its source or falls
+back to casambi-bt's behaviour by itself, logged; the rules are in `docs/code-standards.md`. Every
+source is restated, never copied; one without a licence gives facts only.
 
-| Here | casambi-bt | Source (licence) |
-|---|---|---|
-| A unit state that runs past the packet end is refused | hands it on truncated | the record's own length field, as casambi-bt reads it; nothing sent changes |
-| The first read's version byte is accepted when its low five bits are 10 or more | must equal the network's protocol, or `2B` for 10 and 11 | the official app reads the same byte of a unit's advert as `& 31` (rankjie fork, Apache-2.0); casambi-bt#28 and #71 show firmware updates moving it |
-| Authentication answer `06` fails the attempt; any other is shown, and continues | reads nothing past the MAC | lian/esp32-casambi (MIT), on hardware; ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes |
-| An incoming packet counter that does not rise is refused | not checked | tomshinsky/casambi-lighting-homey (Apache-2.0), on hardware; the rankjie fork saw consecutive counters (Apache-2.0) |
-| A network with an empty key store is refused | takes it as open and skips authentication | no public vectors for the keyless path; nothing is sent |
-| A full cloud answer at the revision held counts as up to date | only an `UPTODATE` status does | the answer's own revision; the board loads a network by rebooting, and the same answer after it would loop |
-| Origin counts 1..255 with the high byte 0, across sessions | counts up from 1 in each session | the official app reads `origin >> 8` as the emitting unit (rankjie fork, Apache-2.0); casambi-bt's Classic context wraps at 255. Defensive: the values are the ones casambi-bt sends in a session's first 255 commands |
-| Fixture and unit type ids are 32-bit | Python integers | Casambi's fixture endpoint: an EnOcean PTM215B/216B is type 200005 (casambi-bt#42), a dimmer when cut to 16 bits. A bug fix: it matches casambi-bt |
-| A control not 8 bits wide scales to the nearest step: `(v × 255 + max / 2) / max`, and back `(b × max + 127) / 255`, where `max = 2^length − 1` | shifts by 8 − length, and raises on a control wider than 8 bits | the rankjie fork's `_unit.py` (Apache-2.0), restated; the identity at 8 bits |
-| The key-exchange reply is the official app's 67 bytes first, and the other form after any attempt that sent it and did not last 30 s, until one form lasts (session step 4) | 66 bytes, `02 x y 01` | the official Android 3.21.0 app, decompiled in the rankjie fork (Apache-2.0), accepted by a real network there. Falls back to casambi-bt's form by itself, logged |
-| The session is ready once the units have reported after authentication, 4 s at most; held commands are judged at the authentication (session step 6) | ready at the authentication answer | the state packets after authentication logged in casambi-bt-hass#33, #35, #41 and #94; nothing sent changes |
-| A link below -85 dBm, read after that wait, is hung up and dialled again: at most twice, never while commands are held, and within 8 s of a drop | keeps whichever unit answered | akumap/esp32-casambi (MIT), on ESP32 hardware; the last draw is always kept |
-| The board dials the strongest light's own address, by the rules under "The network" | dials the network address only | Casambi support article 12000103988 (the app connects to the first unit it sees, usually the strongest); the rankjie fork (Apache-2.0), on a real network: authenticated through a chosen unit's own address, first read confirming it; akumap/esp32-casambi (MIT), on ESP32: the network address is a draw among units. Falls back to the network address by itself after two failed node attempts, logged |
-| The network id is read from the configured address's own short advertisement | not read | the official app, as the rankjie fork's `select_gateway` restates it (Apache-2.0); casambi-bt-hass#53 shows the short form repeated elsewhere, so no other address is read |
-| A unit state's optional bytes are read as `con`, `sid` and `extra` and kept per unit | stepped over | the official app's parser as the rankjie fork's `_parseUnitStates` restates it (Apache-2.0); the offsets are casambi-bt's, nothing sent changes |
-| Provisional: the battery byte reads as a percentage by the app's curve ("State bytes") | not read | rankjie/casambi-bt-hass `diagnostic_sensor.py`, restating the official Android app 3.21 (`mf3.C2`); that repository has no licence, so only the numbers are restated. Not yet checked against an Xpress |
-| A Casambi group, and every unit, is one `SetLevel` to the group target or to target 0; each online member light not already in the commanded state that does not report it within 2 s then gets its own unit command | offers both targets (`_getTarget`, and `setLevel(None)`: "all units in the network"); casambi-bt-hass's group lights send the group operation alone, and nothing there sends target 0 | casambi-bt 0.4.0b5 (Apache-2.0); casambi-bt-hass `light.py` (no licence: behaviour only). No public hardware report of target 0, so the per-unit commands follow by themselves, logged with how many members reached the state |
-| A unit with several dimmers reads as on while any of them is lit | reads its last dimmer | each channel's light is on at a non-zero level; only the confirmation of group commands reads it, nothing sent changes |
+| Here | casambi-bt | Source | Licence |
+|---|---|---|---|
+| **Node selection.** The board dials the strongest light's own advertisement, by the rules under "The network", and goes back to the network address by itself after two failed attempts in a row through units, logged. The network id is read from the configured address's own short advertisement only | dials the network address only, and reads no network id from it | Casambi support article 12000103988: the app connects to the first unit it sees, usually the strongest. The rankjie fork, on a real network: authenticated through a chosen unit's own address, the first read confirming that unit; the advertisement layouts of the official app's `select_gateway`. akumap/esp32-casambi, on ESP32: the network address is a draw among units and can move after a restart. casambi-bt-hass#53: a TV repeated the short form, so no other address is read | Casambi documentation; Apache-2.0; MIT; none, facts only |
+| **RSSI gate.** A link below -85 dBm, read after the state burst, is hung up and dialled again: at most twice, the last draw kept, never while commands are held, and only within 8 s of a drop so a reconnect stays inside Home Assistant's 15 s hold | keeps whichever unit answered | akumap/esp32-casambi, on ESP32 hardware: the -85 dBm gate and two re-rolls. The hold-aware budget is this board's | MIT |
+| **State-burst settle.** The session is ready once the units have reported after the authentication answer, 4 s at most (session step 6); held commands are judged at the answer, so the wait does not age them | ready at the answer | the state packets after authentication logged in casambi-bt-hass#33, #35, #41 and #94. Nothing sent changes | none, facts only |
+| **Authentication answer.** `05` is accepted; `06` is a refusal and fails the attempt; anything else is logged and the session continues. Byte 1 is shown as the key's inferred role, and not checked against the key id | reads nothing past the MAC | lian/esp32-casambi, on hardware: `05` and `06`. Ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes, for key ids `02`, `03` and `19` | MIT; none, facts only |
+| **Key exchange.** The official app's 67-byte reply `02 x y 0D 01` first; after any attempt that sent it and did not last 30 s, the other form, until a session in one form lasts and locks it for the boot (session step 4) | 66 bytes, `02 x y 01` | the official Android 3.21.0 app, decompiled in the rankjie fork, and accepted by a real network there. Falls back to casambi-bt's form by itself, logged | Apache-2.0 |
+| **Origin.** 1..255 with the high byte 0, continuing across sessions | counts up from 1 in each session | the official app reads `origin >> 8` as the emitting unit (rankjie fork's notes); casambi-bt's Classic context wraps at 255. Defensive: the values are the ones casambi-bt sends in a session's first 255 commands | Apache-2.0 |
+| **Unit-state optional bytes.** Read as `con`, `sid` and `extra`, kept per unit and shown; `extra` probably mirrors the level. They never count as a change of state | stepped over | the official app's parser, as the rankjie fork's `_parseUnitStates` restates it; the values in casambi-bt-hass#41 and #94. The offsets are casambi-bt's, nothing sent changes | Apache-2.0; none, facts only |
+| **Type-7 frames.** Each frame from a unit is logged once: the same origin, opcode, target and payload within max(5 s, twice the lifetime) is a copy, counted. Frames from clients (origin high byte 0) are counted apart. No events are decoded yet | decodes button events, a copy suppressed within 0.5 s | casambi-bt's `parse_invocation_stream` (the frame layout); the rankjie fork's notes (`origin >> 8` the emitting unit, the opcode names, copies within 3 s or the lifetime); fdebrus/casambi-ha PR #50 (a release arrived twice, 1.35 s apart) | Apache-2.0; Apache-2.0; none, facts only |
+| **32-bit fixture ids.** Fixture and unit type ids are 32-bit | Python integers | Casambi's fixture endpoint: an EnOcean PTM215B/216B is type 200005 (casambi-bt#42), a dimmer when cut to 16 bits. A bug fix: it matches casambi-bt | Casambi's own answer; none, facts only |
+| **Proportional scaling.** A control not 8 bits wide scales to the nearest step: `(v × 255 + max / 2) / max`, and back `(b × max + 127) / 255`, where `max = 2^length − 1`; the identity at 8 bits | shifts by 8 − length, and raises on a control wider than 8 bits | the rankjie fork's `_unit.py`, restated | Apache-2.0 |
+| **Battery.** Provisional: the battery byte reads as a percentage by the official app's curve ("State bytes") | an unimplemented control: its bits kept, not read | rankjie/casambi-bt-hass `diagnostic_sensor.py`, restating the official Android app 3.21 (`mf3.C2`). Not yet checked against an Xpress | none: only the numbers are restated |
+| **Overheat.** A CBU-TED's 2-bit read-only overheat field is read: 0 is normal, anything else a problem | an unimplemented control: its bits kept, not read | Casambi's fixture endpoint, fixture 526 (CBU-TED): `overheat`, offset 0, length 2, read-only. rankjie/casambi-bt-hass names 1 "was overheated" and 2 "overheated", without a source | Casambi's own answer; none, facts only |
+| **Command confirmation.** Each light command is checked against its target's next report showing the commanded state, within 2 s: latency, misses and no-op commands are counted, and a light row is marked. Nothing is resent | sends and forgets | the Homey implementation's exact-state confirmation (`network.js`), on hardware | Apache-2.0 |
+| **Groups and All lights.** A Casambi group, and every unit, is one `SetLevel` to the group target or to target 0; each online member light not already in the commanded state that does not report it within 2 s then gets its own unit command | offers both targets (`_getTarget`, and `setLevel(None)`: "all units in the network"); casambi-bt-hass's group lights send the group operation alone, and nothing there sends target 0 | casambi-bt 0.4.0b5; casambi-bt-hass `light.py`, behaviour only. No public hardware report of target 0, so the per-unit commands follow by themselves, logged with how many members reached the state | Apache-2.0; none, facts only |
+| **A refused key asks the cloud.** The stored key refused twice in a row asks the cloud for the network, at most once an hour | keeps its cached network until the cache is deleted | casambi-bt#20: refused after a password change until the cache was deleted. Casambi's security whitepaper: cloud tokens are revoked on a password change or role assignment | none, facts only; Casambi documentation |
+| A unit state that runs past the packet end is refused | hands it on truncated | the record's own length field, as casambi-bt reads it. Nothing sent changes | Apache-2.0 |
+| The first read's version byte is accepted when its low five bits are 10 or more | must equal the network's protocol, or `2B` for 10 and 11 | the official app reads the same byte of a unit's advert as `& 31` (rankjie fork); casambi-bt#28 and #71 show firmware updates moving it | Apache-2.0; none, facts only |
+| An incoming packet counter that does not rise is refused | not checked | the Homey implementation, on hardware; the rankjie fork saw consecutive counters | Apache-2.0 |
+| A network with an empty key store is refused | takes it as open and skips authentication | no public vectors for the keyless path. Nothing is sent | n/a |
+| A full cloud answer at the revision held counts as up to date | only an `UPTODATE` status does | the answer's own revision: the board loads a network by rebooting, and the same answer after it would loop | n/a |
+| A unit with several dimmers reads as on while any of them is lit | reads its last dimmer | each channel's light is on at a non-zero level. Only the confirmation of group commands reads it, nothing sent changes | n/a |
+
+## Waiting for a capture
+
+Changes the evidence points at but does not yet prove. Each waits for what is named; the first
+run's record list is in `docs/hardware.md`.
+
+From the first run's page and log:
+
+- **End a session silent for longer than the network's natural idle gap**: the longest silence per
+  session, overnight.
+- **A 6 s supervision-timeout floor** instead of 4 s: drops by reason, supervision timeouts above
+  all.
+- **Exclude the board's WiFi channel from the Bluetooth link's channel map**: drops and slow writes
+  against the WiFi channel the Device card shows.
+- **Operations as write-without-response, paced**: the last and longest acknowledged write, and how
+  long a burst of commands takes.
+- **LE Data Length Extension** on each connection: the same write times and the state burst's
+  duration; it only helps where packets are split on air.
+- **Resend a light command once** when its target does not report the state within 2 s: commands
+  confirmed against unconfirmed.
+- **End a session at once on a plaintext NodeInfo mid-session**: a "failed its MAC" line whose
+  packet starts `01` at a NodeInfo's length.
+- **Demote a unit whose state burst shows fewer online units than the network address's** (a mesh
+  island): the state burst line through that unit and through the network address, both dialled
+  with Connect via.
+
+From Raw unit states:
+
+- **"On at a level" also closes the on/off control** of a fixture with both an on/off control and a
+  dimmer: such a fixture, and its state bytes as the app turns it on at a level.
+- **A problem sensor from `con`**: a value other than `80`, with what the app says of that unit at
+  the time.
+
+From a switch or the app, with the serial log running:
+
+- **Xpress presses as Home Assistant events**: the frames of each button pressed short and held.
+- **Per-channel dimming of the 2xDIM** (opcodes 8–11, `FunctionSetDimmer0`–`3` in the app) instead
+  of `SetState`: the app's own client frame while it dims one channel.
+- **Reseed the network's time from NTP**: what the app sends when it reseeds the time, a phone's
+  Bluetooth log; no public source has its encoding.
+
+From the Home Assistant test:
+
+- **Coalesce a burst of per-light commands into one all-units operation**: the log lines saying how
+  many members of an All lights command reached the state in time.
+- **2xDIM channels as child devices**, named from the cloud's per-channel labels (keyed by control
+  offset, casambi-bt-hass#177): the channel lights as they are, first.
+- **Device manufacturer from the fixture's vendor, model id from the fixture id**: the entities as
+  they are, first.

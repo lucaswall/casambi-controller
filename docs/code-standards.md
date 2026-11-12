@@ -51,7 +51,7 @@ a copy of one library, so:
    either proven on hardware by a named source, or falls back to casambi-bt's behaviour by
    itself, logged, with no reflash.
 4. **Code that differs says so where it differs**, in one line, with the source. Every
-   difference is also listed under "Differences from casambi-bt" in `docs/protocol.md`, with its
+   difference is also listed under "State of the art" in `docs/protocol.md`, with its
    source and that source's licence.
 5. **Expected protocol bytes in tests come from running casambi-bt's or the rankjie fork's code,
    or from a public capture.** Bytes from this site's own capture enter a tracked test only with

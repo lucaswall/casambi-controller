@@ -2,19 +2,29 @@
 
 An ESP32 that puts a Casambi lighting network on Home Assistant. It holds the Bluetooth session
 with the network itself, so the radio sits among the lights and Home Assistant talks to it over
-MQTT. Every light, every channel of a multi-channel unit and every scene appears in Home
-Assistant through MQTT discovery.
+MQTT. Every light, every channel of a multi-channel unit, every Casambi group and every scene
+appears in Home Assistant through MQTT discovery.
 
 - **The whole Evolution protocol on the board**: ECDH handshake, AES-CTR and CMAC sealing, unit
-  states, level/state/scene commands — a port of the casambi-bt Python library, pinned byte for
-  byte by tests generated from that library's own code.
+  states, level/state/group/scene commands. casambi-bt's protocol plus what the official app and
+  hardware-tested implementations show, each difference sourced in `docs/protocol.md`, with the
+  bytes pinned by tests generated from casambi-bt's and the rankjie fork's own code.
+- **Connects through the strongest light**: by that unit's own address, as the Casambi app does,
+  rather than through whichever unit holds the network's address at the moment; back to the
+  network address by itself when units' own addresses fail.
 - **Built for a marginal link**: a 4-second supervision timeout instead of the gateway's 1 s,
-  maximum TX power, an immediate reconnect after a lasting session, commands held across a drop,
-  and every disconnect logged with its reason.
+  maximum TX power, a weak link dialled again, an immediate reconnect after a lasting session,
+  commands held across a drop, and every disconnect logged with its reason.
+- **Groups and All lights**: each Casambi group, and the whole network, is one light in Home
+  Assistant and one operation on the mesh; a member that does not follow gets its own command.
+- **Diagnostics for a first test without Home Assistant**: which unit serves the session and why,
+  every unit heard and how strongly, each command checked against the unit's next report, drops by
+  reason, write times, the frames a battery switch sends, battery and overheat readings, and raw
+  unit states.
 - **Needs the cloud once**: the network's keys, units and fixture types are fetched from the
   Casambi cloud and stored in flash; after that only WiFi and Bluetooth.
 - **A page for a phone** at `http://casambi-controller.local/`: the link, every light with its
-  controls, scenes, what the radio hears, the log. OTA updates, serial-free.
+  controls, groups, scenes, what the radio hears, the log. OTA updates, serial-free.
 
 ## Setup
 
@@ -24,7 +34,8 @@ Assistant through MQTT discovery.
    Linux the serial port needs the `dialout` group (and a fresh login) or PlatformIO's udev rules.
 3. The board fetches the network, connects, and announces the lights to Home Assistant. Before
    pointing it at the broker Home Assistant already uses, read "First connection" in
-   `docs/home-assistant.md`.
+   `docs/home-assistant.md`; before mounting it, read the network's own settings in
+   `docs/hardware.md`.
 
 `make help` lists the rest. `docs/` has the protocol, the MQTT interface and the hardware notes.
 
@@ -38,5 +49,17 @@ not modelled; such units still get their dimmer.
 
 ## Credit
 
-The protocol knowledge is the casambi-bt project's (github.com/lkempf/casambi-bt). This is not
-affiliated with or endorsed by Casambi.
+Protocol facts from these sources are restated, never copied; `docs/protocol.md` says which
+difference each one supports.
+
+- **casambi-bt** by lkempf (github.com/lkempf/casambi-bt, Apache-2.0): the reverse engineering
+  this firmware is built on.
+- **rankjie/casambi-bt** (Apache-2.0): notes on the official Casambi Android app 3.21.0.
+- **akumap/esp32-casambi** (MIT): measurements on ESP32 hardware.
+- **lian/esp32-casambi** (MIT).
+- **tomshinsky/casambi-lighting-homey** (Apache-2.0): hardware notes.
+- Field reports in **lkempf/casambi-bt-hass** and **fdebrus/casambi-ha** (facts only: neither has a
+  licence).
+- Casambi's published documentation.
+
+This is not affiliated with or endorsed by Casambi.

@@ -20,8 +20,10 @@ to change: Home Assistant keys every entity, automation and dashboard on them.
 Lights use the JSON schema. A unit with one dimmer has brightness; a relay is on/off; a unit with
 several dimmers gets one light per channel. A unit with neither a light control nor a battery or
 overheat control (a sensor) gets no entity; a battery switch gets a device with its Battery sensor.
-No light offers flash or transition: units fade by the network's own fade settings, and no public
-source gives the Bluetooth encoding of a per-command fade.
+Units fade with the network's fade times, set under Control options in the Casambi app; on restores
+the last level with the bytes the app's own toggle sends, so it should take the toggle fade. No
+public source shows how to send a per-command fade over Bluetooth, so lights offer no transition
+(nor flash), and Home Assistant drops a transition it is given.
 
 A group light, and All lights, is on when any member light is, at the mean level of the members
 that are on (a dimmer's level, a multi-channel unit's highest channel, 255 for an on/off light),
@@ -83,6 +85,15 @@ a group, any member) is online; a scene and Battery, while the board is up and t
 - A command that arrives while the mesh session is down is held for 15 s and sent when the
   session is back. Home Assistant sends nothing to an unavailable entity, so lights and scenes
   stay available for the first 15 s of a drop: a short drop loses no command.
+- **Manual control can time out.** With Control hierarchy on (Control options in the Casambi app),
+  manual control expires after a timeout, by default 2 hours by day and 30 minutes in the evening,
+  and the light fades to whatever automation still applies, or off (Casambi: "Lights go off by
+  themselves"). Whether the board's commands count as manual control is not known; a light set from
+  Home Assistant that fades off by itself after one of those times is most likely this, not the
+  board.
+- **The network's time is not the board's.** It never sets it: after a power cut that takes every
+  unit down, timers and time-based scenes run on a wrong clock until the app connects or a Cloud
+  Gateway reseeds it (`docs/hardware.md`).
 - A changed network (new units, renamed scenes) is picked up at the daily cloud check, or with
   "Fetch from cloud" on the page, and takes a reboot. Just before it, the entities the new revision
   no longer has (a removed unit, a unit reprofiled to another number of channels, a removed group,
