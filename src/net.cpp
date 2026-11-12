@@ -101,4 +101,6 @@ bool clock_trusted() { return time(nullptr) >= kEpochSane; }
 
 bool ota_ready() { return g_ota_ready; }
 
+void modem_sleep(bool on) { WiFi.setSleep(on); }
+
 }  // namespace casambi::net

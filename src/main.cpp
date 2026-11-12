@@ -7,6 +7,7 @@
 
 #include <Arduino.h>
 #include <esp_ota_ops.h>
+#include <esp_bt.h>
 #include <esp_system.h>
 
 #include <cstring>
@@ -150,14 +151,19 @@ static void retract_gone(const JsonDocument &doc) {
 static void check_cloud() {
   // Before an OTA image is kept, the reboot a changed network takes would roll the image back.
   if (network_loaded && !image_kept) return;
-  if (!net::connected() || !address_ok || !schedule.due(millis(), cloud_asked, network_loaded)) return;
+  // After net::loop() has seen WiFi up: OTA, mDNS and the clock start there, not hours later.
+  if (!net::ota_ready() || !net::connected() || !address_ok || !schedule.due(millis(), cloud_asked, network_loaded)) return;
   cloud_asked = false;
   logline("cloud", "checking the network (holding revision %u)", (unsigned)network.revision);
   const uint32_t started = millis();
+  // Without Bluetooth yet, WiFi need not doze: each TLS round trip would wait for a beacon.
+  const bool awake = !mesh::started();
+  if (awake) net::modem_sleep(false);
   JsonDocument doc;
   char why[160] = "";
   const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded ? network.revision : 0,
                                        network_loaded ? network.id : "", doc, why, sizeof why);
+  if (awake) net::modem_sleep(true);
   // The fetch is the deepest the loop task's 8 KB stack goes, and TLS needs one large block.
   logline("cloud", "took %u ms; largest free block %u B, loop stack never below %u B free",
           (unsigned)(millis() - started), (unsigned)ESP.getMaxAllocHeap(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
@@ -271,6 +277,9 @@ static void led() {
 
 void setup() {
   restart::begin();
+  // Only BLE is used: the controller's Classic memory goes back to the heap, which TLS needs.
+  const uint32_t heap_before = ESP.getFreeHeap();
+  const esp_err_t classic = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
   Serial.begin(115200);
   pinMode(kLed, OUTPUT);
   digitalWrite(kLed, LOW);
@@ -280,6 +289,8 @@ void setup() {
   logline("boot", "%s rev %d, flash %u, heap %u, reset reason: %s%s%s%s, boot %u since power-on", ESP.getChipModel(),
           ESP.getChipRevision(), (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(), reset_reason(),
           *restart::cause() ? " (" : "", restart::cause(), *restart::cause() ? ")" : "", (unsigned)restart::boots());
+  logline("boot", "Classic Bluetooth memory: %s, heap %u -> %u", classic == ESP_OK ? "released" : esp_err_to_name(classic),
+          (unsigned)heap_before, (unsigned)ESP.getFreeHeap());
   p256_ok = ecdh::self_test();
   if (p256_ok) {
     logline("boot", "P-256 self-test passed");

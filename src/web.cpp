@@ -215,23 +215,27 @@ void send_json(const JsonDocument &doc) {
   serializeJson(doc, out);
 }
 
-// A number, or null when there is none yet: the page shows a dash rather than a zero.
-void number_or_null(JsonVariant v, bool has, long long value) {
+// A number, or null when there is none yet: the page shows a dash rather than a zero. Takes the
+// member proxy itself: converted to a JsonVariant first, a member that does not exist yet stays
+// unbound and the assignment is dropped, so the key was missing from every reply.
+template <typename Slot>
+void number_or_null(Slot slot, bool has, long long value) {
   if (has) {
-    v.set(value);
+    slot = value;
   } else {
-    v.set(nullptr);
+    slot = nullptr;
   }
 }
 
-void hex_or_null(JsonVariant v, bool has, uint32_t value) {
+template <typename Slot>
+void hex_or_null(Slot slot, bool has, uint32_t value) {
   if (!has) {
-    v.set(nullptr);
+    slot = nullptr;
     return;
   }
   char text[12];
   snprintf(text, sizeof text, "0x%08x", static_cast<unsigned>(value));
-  v.set(text);
+  slot = text;
 }
 
 const char *unit_name(int id) {
@@ -1188,7 +1192,7 @@ void begin(const char *hostname, const char *build, const Network *network, Hook
 
 void loop() {
   if (!g_started) {
-    if (net::connected()) start();
+    if (net::ota_ready()) start();  // after OTA has started mDNS, which the server is advertised on
     return;
   }
   server.handleClient();

@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+// Tells the core this firmware uses BLE: otherwise its startup releases the BLE controller's memory,
+// as for a sketch with no Bluetooth, and NimBLE's controller init fails later.
+#include <esp32-hal-alloc-ble-mem.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -1583,6 +1586,17 @@ const char *phase_name(Phase p) {
 }
 
 void begin(Network *network, const uint8_t address[6]) {
+  static bool failed = false;  // once: the loop asks again on every pass while the mesh is not started
+  if (failed) return;
+  const uint32_t heap = ESP.getFreeHeap();
+  if (!NimBLEDevice::init("casambi-controller")) {
+    failed = true;
+    logerror("mesh", "Bluetooth did not start (heap %u, largest block %u): no session until a reboot", (unsigned)heap,
+             (unsigned)ESP.getMaxAllocHeap());
+    return;
+  }
+  logline("mesh", "Bluetooth started: heap %u -> %u, largest block %u", (unsigned)heap, (unsigned)ESP.getFreeHeap(),
+          (unsigned)ESP.getMaxAllocHeap());
   g_net = network;
   memcpy(g_address, address, 6);
   // Once: the network cannot change without a reboot, and the policy runs under g_stats_lock.
@@ -1604,7 +1618,6 @@ void begin(Network *network, const uint8_t address[6]) {
   g_confirm.observe(on_settled);
   g_rx = xQueueCreate(kRxDepth, sizeof(Rx));
   g_cmd = xQueueCreate(kCmdDepth, sizeof(Command));
-  NimBLEDevice::init("casambi-controller");
   NimBLEDevice::setPower(kTxPowerDbm);
   NimBLEDevice::setMTU(kMtu);
   NimBLEScan *s = NimBLEDevice::getScan();

@@ -16,6 +16,8 @@ bool connected();
 int32_t rssi();
 const char *ip();  // "" while down
 bool clock_trusted();  // NTP has answered since boot
-bool ota_ready();      // the OTA listener is up
+bool ota_ready();
+// Off only while Bluetooth is not running: ESP-IDF requires modem sleep once it shares the radio.
+void modem_sleep(bool on);      // the OTA listener is up
 
 }  // namespace casambi::net
