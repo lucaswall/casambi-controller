@@ -232,18 +232,26 @@ static void ota_starting() {
   mesh::pause();
 }
 
+static bool on_probation() {
+  esp_ota_img_states_t state;
+  return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+         state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
 // Asked for over the web API. An image still on probation is kept first when it would be kept
 // anyway but for its 60 s: whoever asked expects this image back, and it is answering requests.
 static const char *ask_reboot() {
   reboot_asked = true;
   reboot_asked_at = millis();
-  if (image_kept || (p256_ok && net::ota_ready())) return "rebooting into this image";
-  return "rebooting; this image has not passed its checks, so the previous one comes back";
+  if (on_probation() && !(p256_ok && net::ota_ready())) {
+    return "rebooting; this image is on probation and has not passed its checks, so the previous one comes back";
+  }
+  return "rebooting into this image";
 }
 
 static void reboot_if_asked() {
   if (!reboot_asked || !elapsed(millis(), reboot_asked_at, kRebootDelayMs)) return;
-  if (!image_kept && p256_ok && net::ota_ready()) keep_running_image("a reboot was asked for");
+  if (!image_kept && on_probation() && p256_ok && net::ota_ready()) keep_running_image("a reboot was asked for");
   logline("boot", "rebooting: asked for over the web API");
   reboot_cleanly("asked for over the web API");
 }

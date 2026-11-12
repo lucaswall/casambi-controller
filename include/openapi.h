@@ -13,7 +13,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
  "info": {
   "title": "casambi-controller",
   "version": "1",
-  "description": "An ESP32 that holds a Bluetooth session with a Casambi Evolution network. Everything is on the local network, with no authentication; requests must name the board by its own .local name or IP address (Host check), and a browser POST must come from the same origin. Actions reply with a ticket; read GET /api/commands?ticket=N until its outcome is final to know whether the light really changed. docs/api.md in the repository has the full reference."
+  "description": "An ESP32 that holds a Bluetooth session with a Casambi Evolution network. Local network only, no authentication. Every request must name the board by its own name (casambi-controller, casambi-controller.local, or with .lan, .home, .home.arpa, .internal or .localdomain) or its IP address; any other Host gets a plain-text 403 (DNS-rebinding protection). A browser POST from another origin gets a JSON 403. Light, group and scene commands reply with a ticket: read GET /api/commands?ticket=N until final is true to know whether the light changed; only confirmed and already mean the light was seen in that state. docs/api.md in the repository is the full reference."
  },
  "paths": {
   "/api": {
@@ -25,10 +25,47 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "build": {
+           "type": "string"
+          },
+          "openapi": {
+           "type": "string"
+          },
+          "docs": {
+           "type": "string"
+          },
+          "note": {
+           "type": "string"
+          },
+          "endpoints": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "method": {
+              "type": "string"
+             },
+             "path": {
+              "type": "string"
+             },
+             "summary": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
+     },
+     "503": {
+      "$ref": "#/components/responses/LowMemory"
      }
     }
    }
@@ -66,7 +103,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       }
      },
      "503": {
-      "description": "Not enough memory to build the reply; try again"
+      "$ref": "#/components/responses/LowMemory"
      }
     }
    }
@@ -94,7 +131,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       }
      },
      "503": {
-      "description": "Not enough memory; try again"
+      "$ref": "#/components/responses/LowMemory"
      }
     }
    }
@@ -114,7 +151,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       }
      },
      "503": {
-      "description": "Not enough memory; try again"
+      "$ref": "#/components/responses/LowMemory"
      }
     }
    }
@@ -131,7 +168,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
        "type": "integer",
        "minimum": 1
       },
-      "description": "One command; 404 once it has left the journal (the last 32 are kept)"
+      "description": "One command; 404 once it has left the journal. It keeps the last 64, dropping commands from Home Assistant and group members before an API ticket."
      }
     ],
     "responses": {
@@ -146,6 +183,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
           },
           {
            "type": "object",
+           "required": [
+            "commands"
+           ],
            "properties": {
             "commands": {
              "type": "array",
@@ -169,6 +209,12 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "503": {
+      "$ref": "#/components/responses/LowMemory"
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
      }
     }
    }
@@ -198,7 +244,17 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
        "type": "integer",
        "minimum": 0
       },
-      "description": "Only lines with a larger seq. A collapsed repeat moves its line to a new seq."
+      "description": "Only lines with a larger seq: pass the previous reply's next. A collapsed repeat moves its line to a new seq."
+     },
+     {
+      "name": "boot",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "description": "The boot a previous reply carried. If the board has rebooted since, the reply says restarted and starts over from the oldest line."
      }
     ],
     "responses": {
@@ -211,13 +267,16 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
      }
     }
    }
   },
   "/api/debug": {
    "get": {
-    "summary": "Everything in one document, streamed: device (chip, memory, tasks, partitions, OTA image state, filesystem, WiFi, time, restart cause, last crash), settings, status, units, network, commands, log and errors. Never keys or passwords.",
+    "summary": "Everything in one document, streamed a section at a time: device (chip, memory, tasks, OTA slots, filesystem, WiFi, clock, restart cause, last crash), settings, status, units and commands (the arrays /api/units and /api/commands carry), network, log and errors. A section that ran out of memory is null and named in truncated[]. Never keys or passwords.",
     "responses": {
      "200": {
       "description": "Debug dump",
@@ -330,6 +389,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "503": {
       "$ref": "#/components/responses/Refused"
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -385,6 +447,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "503": {
       "$ref": "#/components/responses/Refused"
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -419,6 +484,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "503": {
       "$ref": "#/components/responses/Refused"
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -436,6 +504,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -474,6 +545,12 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
+     },
+     "400": {
+      "$ref": "#/components/responses/Bad"
      }
     }
    }
@@ -491,6 +568,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -508,6 +588,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -525,6 +608,9 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         }
        }
       }
+     },
+     "403": {
+      "$ref": "#/components/responses/CrossOrigin"
      }
     }
    }
@@ -543,7 +629,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
     }
    },
    "Held": {
-    "description": "The link is down or settling; held for 15 s at most and sent if it is back by then; follow its ticket",
+    "description": "The link is down (state held) or back but reading the units' first reports (state settling); held for 15 s at most and sent if the link is ready by then; follow its ticket",
     "content": {
      "application/json": {
       "schema": {
@@ -573,11 +659,31 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
     }
    },
    "Refused": {
-    "description": "Not taken: no network loaded yet, or the hand-off queue was full",
+    "description": "Not taken: the hand-off queue was full, or the radio task never started (no network loaded, or a bad Bluetooth address in the build). The ticket is real; its outcome is refused.",
     "content": {
      "application/json": {
       "schema": {
        "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "CrossOrigin": {
+    "description": "A browser POST whose Origin is not this board",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "LowMemory": {
+    "description": "Not enough memory to build the reply; try again",
+    "content": {
+     "text/plain": {
+      "schema": {
+       "type": "string"
       }
      }
     }
@@ -593,7 +699,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      "ticket": {
       "type": "integer",
       "nullable": true,
-      "description": "Read GET /api/commands?ticket=N"
+      "description": "Light, group and scene commands: read GET /api/commands?ticket=N. null for reconnect, connect, survey, refresh and reboot."
      },
      "state": {
       "type": "string",
@@ -618,7 +724,8 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "ticket": {
       "type": "integer",
-      "nullable": true
+      "nullable": true,
+      "description": "A 503 refusal carries the refused command's ticket; otherwise null"
      }
     }
    },
@@ -631,7 +738,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      "parent": {
       "type": "integer",
       "nullable": true,
-      "description": "The group command this member's own command came from"
+      "description": "The group command this member's own command came from; null for a command that was asked for"
      },
      "source": {
       "type": "string",
@@ -660,9 +767,11 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       "type": "string",
       "enum": [
        "on",
-       "off"
+       "off",
+       null
       ],
-      "nullable": true
+      "nullable": true,
+      "description": "null for a scene"
      },
      "brightness": {
       "type": "integer",
@@ -699,15 +808,15 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "tracked": {
       "type": "integer",
-      "description": "Units checked against their state reports"
+      "description": "Units checked against their own state reports"
      },
      "reached": {
       "type": "integer",
-      "description": "Of those, units that reported the commanded state"
+      "description": "Of those, units that reported the commanded state or were already in it; not the ones a newer command took over"
      },
      "children": {
       "type": "integer",
-      "description": "Group members sent their own command"
+      "description": "Group members sent their own command: on/off-only lights switched off one by one, and members that did not show the state and that no newer command or scene has named since"
      },
      "age_ms": {
       "type": "integer",
@@ -728,18 +837,23 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       "nullable": true,
       "description": "From the write to the confirming report"
      }
-    }
+    },
+    "required": [
+     "ticket",
+     "outcome",
+     "final"
+    ]
    },
    "Log": {
     "type": "object",
     "properties": {
      "next": {
       "type": "integer",
-      "description": "Pass as since= on the next call"
+      "description": "Pass as since= on the next call; it stays below a line that did not fit in memory, so that line comes again"
      },
      "gap": {
       "type": "boolean",
-      "description": "Lines after since= were evicted before this call"
+      "description": "Lines after since= left the ring before this call read them"
      },
      "lines": {
       "type": "array",
@@ -763,7 +877,11 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
      },
      "restarted": {
       "type": "boolean",
-      "description": "since= was past every line: the board rebooted after that call, and the lines start over from the oldest held"
+      "description": "The board rebooted after the call that gave since= (boot= differs, or since= is past every line): the lines start over from the oldest held"
+     },
+     "boot": {
+      "type": "integer",
+      "description": "Drawn at every boot; pass it back as boot= with since="
      }
     }
    },

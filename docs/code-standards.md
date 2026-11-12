@@ -90,7 +90,7 @@ Agents test and run this board through `docs/api.md`, often with no one watching
 - **An action's reply is a ticket, not a promise.** It says whether the command was taken; the
   journal says whether the light changed. Never answer "done" for something the board has not
   observed.
-- **Null, not zero, for what is not known yet.** An agent reads a 0 as a measurement.
+- **Null, not zero, for a new field not known yet.** An agent reads a 0 as a measurement.
 - **The keys never leave.** Nothing under `/api` serves the network document, its keys or its id.
 
 ## Testing

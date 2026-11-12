@@ -351,12 +351,19 @@ void on_pending_gone(const Command &c, Gone why) {
                                                    : Outcome::Overflow);
 }
 
+// Units that reached the state: those tracked, less the ones still awaited and the ones a newer
+// command took over.
+uint8_t reached_of(const Sent &s) {
+  const unsigned gone = static_cast<unsigned>(__builtin_popcountll(s.expect | s.replaced));
+  return static_cast<uint8_t>(s.tracked > gone ? s.tracked - gone : 0);
+}
+
 void on_settled(const Sent &s, Settled how, uint32_t latency) {
   journal([&](CommandJournal &j) {
     if (how == Settled::Confirmed) {
       j.confirmed(s.cmd.ticket, millis(), latency);
     } else {
-      j.finish(s.cmd.ticket, Outcome::Replaced, millis());
+      j.replaced(s.cmd.ticket, millis(), reached_of(s));
     }
   });
 }
@@ -410,6 +417,8 @@ uint8_t take_for_unit(uint8_t index, const Command &group) {
 void absorb_commands() {
   Command c;
   while (xQueueReceive(g_cmd, &c, 0) == pdTRUE) take(c);
+  // An outage must not leave a ticket held for as long as it lasts.
+  if (!g_ready && !g_settling) g_pending.prune(millis());
   const uint32_t dropped = g_pending.dropped();
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -852,18 +861,20 @@ void group_done(const Sent &s, bool ended) {
   mark_unconfirmed(s.expect);
   const uint64_t resend = fallback_members(s.expect, s.cmd.seq, g_touch, g_scene_seq);
   const uint64_t skipped = s.expect & ~resend;
+  const unsigned reached = reached_of(s);
+  // The group's outcome before its members' own commands, each of which takes a journal entry.
+  journal([&](CommandJournal &j) {
+    j.group_done(s.cmd.ticket, millis(), static_cast<uint8_t>(reached),
+                 static_cast<uint8_t>(__builtin_popcountll(s.replaced)), ended);
+  });
   uint8_t children = 0;
   for (uint8_t i = 0; i < g_net->nunits; i++) {
     if (resend >> i & 1) children += take_for_unit(i, s.cmd);
   }
+  journal([&](CommandJournal &j) { j.add_children(s.cmd.ticket, children); });
   char target[32], state[16], head[96], sent[112] = "", left[112] = "", list[80];
   command_text(s.cmd, target, sizeof target, state, sizeof state);
-  const unsigned reached = s.tracked - static_cast<unsigned>(__builtin_popcountll(s.expect));
   const uint32_t ms = millis() - s.sent_at;
-  journal([&](CommandJournal &j) {
-    j.group_done(s.cmd.ticket, millis(), static_cast<uint8_t>(reached), ended);
-    j.add_children(s.cmd.ticket, children);
-  });
   if (ended) {
     snprintf(head, sizeof head, "%s %s: %u of %u reached before the session ended", target, state, reached, s.tracked);
   } else {
@@ -1532,7 +1543,7 @@ void task(void *) {
     g_reply_written = false;
     g_lasting = false;
     End end = End::Failed;
-    if ((!rescan || scan(listen || !g_scanned)) && choose_target(c) && connect(c.via) && handshake(end) &&
+    if ((!rescan || scan(listen || !g_scanned)) && !g_pause && choose_target(c) && connect(c.via) && handshake(end) &&
         settle(end, c.why == Why::Asked) && gate(end, c.why == Why::Asked)) {
       end = serve();
       if (g_surveying) end_survey();

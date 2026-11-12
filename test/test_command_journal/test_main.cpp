@@ -98,7 +98,7 @@ void test_a_group_with_misses_is_partial_with_its_children() {
   j.received(group(9, 1), 0);
   j.sent(9, 10, 5, 5);
   j.add_children(9, 2);
-  j.group_done(9, 2010, 3, false);
+  j.group_done(9, 2010, 3, 0, false);
   const JournalEntry *e = j.find(9);
   TEST_ASSERT_EQUAL(Outcome::Partial, e->outcome);
   TEST_ASSERT_EQUAL_UINT8(5, e->tracked);
@@ -110,7 +110,7 @@ void test_a_group_every_member_reached_is_confirmed() {
   CommandJournal j;
   j.received(group(9, 1), 0);
   j.sent(9, 10, 2, 2);
-  j.group_done(9, 2010, 2, false);
+  j.group_done(9, 2010, 2, 0, false);
   TEST_ASSERT_EQUAL(Outcome::Confirmed, j.find(9)->outcome);
 }
 
@@ -118,7 +118,7 @@ void test_a_group_cut_by_the_session_end_says_so() {
   CommandJournal j;
   j.received(group(9, 1), 0);
   j.sent(9, 10, 4, 4);
-  j.group_done(9, 900, 1, true);
+  j.group_done(9, 900, 1, 0, true);
   j.add_children(9, 3);  // its members are held for the next session after it ended
   TEST_ASSERT_EQUAL(Outcome::SessionEnded, j.find(9)->outcome);
   TEST_ASSERT_EQUAL_UINT8(3, j.find(9)->children);
@@ -132,6 +132,64 @@ void test_a_member_command_names_its_group() {
   j.received(c, 0);
   TEST_ASSERT_EQUAL_UINT32(9, j.find(12)->parent);
   TEST_ASSERT_EQUAL(Command::Source::Fallback, j.find(12)->source);
+}
+
+// Members a newer command took over are not counted as reached, and a group they account for is
+// replaced, not confirmed.
+void test_a_group_whose_misses_went_to_newer_commands_is_replaced() {
+  CommandJournal j;
+  j.received(group(9, 1), 0);
+  j.sent(9, 10, 3, 3);
+  j.group_done(9, 2010, 1, 2, false);
+  TEST_ASSERT_EQUAL(Outcome::Replaced, j.find(9)->outcome);
+  TEST_ASSERT_EQUAL_UINT8(1, j.find(9)->reached);
+  j.received(group(10, 1), 0);
+  j.sent(10, 10, 3, 3);
+  j.group_done(10, 2010, 1, 1, false);  // one replaced, one missed
+  TEST_ASSERT_EQUAL(Outcome::Partial, j.find(10)->outcome);
+}
+
+void test_replaced_records_what_was_reached() {
+  CommandJournal j;
+  j.received(group(9, 1), 0);
+  j.sent(9, 10, 2, 1);
+  j.replaced(9, 300, 1);
+  TEST_ASSERT_EQUAL(Outcome::Replaced, j.find(9)->outcome);
+  TEST_ASSERT_EQUAL_UINT8(1, j.find(9)->reached);
+}
+
+static Command from(uint32_t ticket, Command::Source source) {
+  Command c = light(ticket, 1, true);
+  c.source = source;
+  return c;
+}
+
+// Home Assistant's finished commands go first: an agent's ticket outlives them.
+void test_an_api_ticket_outlives_finished_commands_from_elsewhere() {
+  CommandJournal j;
+  j.received(from(1, Command::Source::Web), 0);
+  for (uint32_t t = 2; t <= kJournalEntries; t++) {
+    j.received(from(t, Command::Source::Mqtt), t);
+    j.finish(t, Outcome::Sent, t);
+  }
+  j.received(from(kJournalEntries + 1, Command::Source::Mqtt), 99);
+  TEST_ASSERT_NOT_NULL(j.find(1));
+  TEST_ASSERT_NULL(j.find(2));
+  TEST_ASSERT_NOT_NULL(j.find(3));
+}
+
+// An All command's members, one per light, cannot push the All command out.
+void test_a_groups_members_never_push_out_the_group() {
+  CommandJournal j;
+  j.received(group(1, 0), 0);
+  j.finish(1, Outcome::Partial, 10);
+  for (uint32_t t = 2; t <= kJournalEntries + 10; t++) {
+    Command c = from(t, Command::Source::Fallback);
+    c.parent = 1;
+    j.received(c, t);
+  }
+  TEST_ASSERT_NOT_NULL(j.find(1));
+  TEST_ASSERT_EQUAL_UINT8(kJournalEntries, j.count());
 }
 
 void test_the_oldest_entry_makes_room_and_is_forgotten() {
@@ -175,6 +233,10 @@ int main() {
   RUN_TEST(test_a_group_every_member_reached_is_confirmed);
   RUN_TEST(test_a_group_cut_by_the_session_end_says_so);
   RUN_TEST(test_a_member_command_names_its_group);
+  RUN_TEST(test_a_group_whose_misses_went_to_newer_commands_is_replaced);
+  RUN_TEST(test_replaced_records_what_was_reached);
+  RUN_TEST(test_an_api_ticket_outlives_finished_commands_from_elsewhere);
+  RUN_TEST(test_a_groups_members_never_push_out_the_group);
   RUN_TEST(test_the_oldest_entry_makes_room_and_is_forgotten);
   RUN_TEST(test_ticket_zero_is_never_found);
   RUN_TEST(test_every_outcome_has_a_name);

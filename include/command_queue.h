@@ -82,6 +82,20 @@ class PendingCommands {
     return false;
   }
 
+  // With no session: drops what has waited past its time, judged now. When the link comes back, pop()
+  // judges a command by when it did; one already too old now is too old then.
+  void prune(uint32_t now) {
+    for (uint8_t i = 0; i < count_;) {
+      if (elapsed(now, slots_[i].at_ms, kPendingMaxAgeMs)) {
+        tell(slots_[i], Gone::Expired);
+        remove(i);
+        dropped_++;
+      } else {
+        i++;
+      }
+    }
+  }
+
   // A command whose write failed goes back where it came from, ahead of everything that arrived
   // after it: a scene and then a light command for one of its lights must not run swapped.
   void requeue(const Command &c) {

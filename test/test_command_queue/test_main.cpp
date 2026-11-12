@@ -279,6 +279,23 @@ void test_the_observer_hears_an_expired_and_an_overflowed_command() {
   TEST_ASSERT_EQUAL_UINT32(100, g_ticket[0]);
 }
 
+// With the link down, a held command expires on time, and the observer hears it.
+void test_prune_drops_what_has_waited_past_its_time() {
+  g_gone = 0;
+  PendingCommands q;
+  q.observe(note_gone);
+  push(q, ticketed(light(1, -1, true, 0), 41));
+  push(q, ticketed(light(2, -1, true, 10000), 42));
+  q.prune(kPendingMaxAgeMs - 1);
+  TEST_ASSERT_EQUAL_UINT8(2, q.count());
+  q.prune(kPendingMaxAgeMs);  // the same edge pop() uses
+  TEST_ASSERT_EQUAL_UINT8(1, q.count());
+  TEST_ASSERT_EQUAL_UINT8(1, g_gone);
+  TEST_ASSERT_EQUAL(Gone::Expired, g_why[0]);
+  TEST_ASSERT_EQUAL_UINT32(41, g_ticket[0]);
+  TEST_ASSERT_EQUAL_UINT32(1, q.dropped());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_arrival_order_is_kept);
@@ -299,5 +316,6 @@ int main() {
   RUN_TEST(test_the_observer_hears_a_superseded_command);
   RUN_TEST(test_the_observer_hears_a_member_a_group_command_covers);
   RUN_TEST(test_the_observer_hears_an_expired_and_an_overflowed_command);
+  RUN_TEST(test_prune_drops_what_has_waited_past_its_time);
   return UNITY_END();
 }

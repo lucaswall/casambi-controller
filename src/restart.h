@@ -16,6 +16,10 @@ const char *cause();
 // Boots since the board was last powered on: a crash loop shows here.
 uint32_t boots();
 
+// A number drawn at boot: the API's log numbering restarts with every boot, and a reader that
+// passes this back learns that it has.
+uint32_t boot_id();
+
 // Stores why for the next boot without restarting: ArduinoOTA restarts by itself after an upload.
 void note(const char *why);
 

@@ -87,6 +87,7 @@ const char *source_name(Command::Source s) {
 
 constexpr size_t kChunkHead = 6;      // "%04x\r\n": leading zeros keep it one width
 constexpr size_t kChunkBody = 1400;   // about one TCP segment
+constexpr uint32_t kStreamMs = 30000;  // a whole reply, however slowly the client reads
 
 // A response body streamed a segment at a time, as chunks from HTTP/1.1 on: nothing is built whole,
 // so no reply needs one large free block, which TLS also wants. A short write closes the client:
@@ -95,7 +96,7 @@ constexpr size_t kChunkBody = 1400;   // about one TCP segment
 // static rather than on the loop's 8 KB stack.
 class Chunked : public Print {
  public:
-  explicit Chunked(const char *type) : framed_(server.version() != "HTTP/1.0") {
+  explicit Chunked(const char *type) : framed_(server.version() != "HTTP/1.0"), started_(millis()) {
     server.sendHeader("Cache-Control", "no-store");
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, type, "");
@@ -133,7 +134,8 @@ class Chunked : public Print {
     }
     used_ = 0;
     NetworkClient client = server.client();
-    if (client.write(start, len) == len) return true;
+    // A client draining a trickle would hold the loop task, and with it MQTT and the watchdog.
+    if (!elapsed(millis(), started_, kStreamMs) && client.write(start, len) == len) return true;
     client.stop();
     dead_ = true;
     return false;
@@ -142,6 +144,7 @@ class Chunked : public Print {
   static char buf_[kChunkHead + kChunkBody + 2];
   size_t used_ = 0;
   bool framed_;
+  uint32_t started_;
   bool dead_ = false;
 };
 
@@ -163,33 +166,41 @@ void send_log(bool errors) {
   }
 }
 
-// {"restarted":..,"gap":..,"lines":[{seq,uptime_s,repeats,text}],"next":N}: a caller passes next
-// as since= on its following call. gap: lines after since= left the ring before this call read
-// them. restarted: since= is past every line, so it came from before a reboot, and the lines start
-// over from the oldest held.
-void write_log(Print &out, bool errors, uint32_t since) {
-  const uint32_t evicted = log_evicted_seq(errors);
-  uint32_t next = log_last_seq(errors);
-  const bool restarted = since > next;
+// {"boot":..,"restarted":..,"lines":[{seq,uptime_s,repeats,text}],"gap":..,"next":N}: a caller
+// passes next as since= on its following call, with boot=. restarted: the board has rebooted since
+// (boot= differs, or since= is past every line), and the lines start over from the oldest held.
+// gap: lines after since= left the ring before they were read, judged after reading. A line that
+// would not fit in memory ends the reply before it, and next stays below it.
+void write_log(Print &out, bool errors, uint32_t since, bool other_boot) {
+  const uint32_t last = log_last_seq(errors);
+  const bool restarted = other_boot || since > last;
   if (restarted) since = 0;
-  out.print(R"({"restarted":)");
+  out.print(R"({"boot":)");
+  out.print(restart::boot_id());
+  out.print(R"(,"restarted":)");
   out.print(restarted ? "true" : "false");
-  out.print(R"(,"gap":)");
-  out.print(since < evicted ? "true" : "false");
   out.print(R"(,"lines":[)");
-  bool first = true;
+  uint32_t next = since;
+  bool first = true, cut = false;
   for (uint32_t seq = since; log_after(errors, seq, g_line); seq = g_line.seq) {
     JsonDocument d;
     d["seq"] = g_line.seq;
     d["uptime_s"] = g_line.seconds;
     d["repeats"] = g_line.repeats;
     d["text"] = static_cast<const char *>(g_line.text);
+    if (d.overflowed()) {
+      cut = true;
+      break;
+    }
     if (!first) out.print(',');
     first = false;
     serializeJson(d, out);
-    if (g_line.seq > next) next = g_line.seq;
+    next = g_line.seq;
   }
-  out.print(R"(],"next":)");
+  if (!cut && last > next) next = last;
+  out.print(R"(],"gap":)");
+  out.print(since < log_evicted_seq(errors) ? "true" : "false");
+  out.print(R"(,"next":)");
   out.print(next);
   out.print('}');
 }
@@ -228,8 +239,12 @@ const char *unit_name(int id) {
   return i >= 0 ? g_network->units[i].name : nullptr;
 }
 
-void build_status(JsonDocument &doc) {
-  const mesh::Stats s = mesh::stats();
+// The copies are static: off the loop task's stack (the advertisers alone are 1.3 KB), and not
+// const, because ArduinoJson 7 stores a const char array by pointer and serialises it after this
+// returns.
+__attribute__((noinline)) void build_status(JsonDocument &doc) {
+  static mesh::Stats s;
+  s = mesh::stats();
 
   JsonObject link = doc["link"].to<JsonObject>();
   link["phase"] = mesh::phase_name(s.phase);
@@ -330,7 +345,7 @@ void build_status(JsonDocument &doc) {
   link["pending"] = s.pending;
   link["pending_dropped"] = s.pending_dropped;
 
-  mesh::Advertiser adv[mesh::kMaxAdvertisers];
+  static mesh::Advertiser adv[mesh::kMaxAdvertisers];
   const uint8_t nadv = mesh::advertisers(adv, mesh::kMaxAdvertisers);
   JsonArray heard = doc["heard"].to<JsonArray>();
   for (uint8_t i = 0; i < nadv; i++) {
@@ -460,7 +475,7 @@ void send_status() {
 
 // One entry per unit, lights or not, for the page's raw table while it is open: the live states,
 // names and public fixture layouts, never the network document.
-void build_units(JsonArray units) {
+__attribute__((noinline)) void build_units(JsonArray units) {
   mesh::ModelLock hold;
   const uint32_t now = millis();
   for (uint8_t i = 0; i < g_network->nunits; i++) {
@@ -511,7 +526,7 @@ void send_units() {
 }
 
 // The network's structure, as an agent needs it to address things: never its keys or its id.
-void build_network(JsonObject out) {
+__attribute__((noinline)) void build_network(JsonObject out) {
   out["name"] = g_network->name;
   out["revision"] = g_network->revision;
   out["protocol"] = g_network->protocol;
@@ -590,12 +605,14 @@ void command_json(JsonObject o, const JournalEntry &e, uint32_t now) {
   number_or_null(o["latency_ms"], e.outcome == Outcome::Confirmed && e.latency_ms, e.latency_ms);
 }
 
-void build_commands(JsonArray out) {
+// False when there was no memory to copy the journal: an empty list would read as no commands.
+bool build_commands(JsonArray out) {
   std::unique_ptr<JournalEntry[]> list(new (std::nothrow) JournalEntry[kJournalEntries]);
-  if (!list) return;
+  if (!list) return false;
   const uint8_t n = mesh::commands(list.get(), kJournalEntries);
   const uint32_t now = millis();
   for (uint8_t i = 0; i < n; i++) command_json(out.add<JsonObject>(), list[i], now);
+  return true;
 }
 
 void reply_json(int code, bool ok, const char *state, const char *message, uint32_t ticket = 0);
@@ -623,8 +640,9 @@ void send_commands() {
       return;
     }
     command_json(doc.to<JsonObject>(), e, millis());
-  } else {
-    build_commands(doc["commands"].to<JsonArray>());
+  } else if (!build_commands(doc["commands"].to<JsonArray>())) {
+    server.send(503, "text/plain; charset=utf-8", "low memory\n");
+    return;
   }
   send_json(doc);
 }
@@ -635,9 +653,15 @@ void send_log_json() {
     reply_json(400, false, nullptr, "since must be a number from a previous reply's next");
     return;
   }
+  long boot = 0;
+  if (server.hasArg("boot") && !arg_int("boot", 0, 0x7FFFFFFF, boot)) {
+    reply_json(400, false, nullptr, "boot must be the number a previous reply carried");
+    return;
+  }
   const bool errors = server.arg("errors") == "1";
   Chunked out("application/json");
-  write_log(out, errors, static_cast<uint32_t>(since));
+  write_log(out, errors, static_cast<uint32_t>(since),
+            server.hasArg("boot") && static_cast<uint32_t>(boot) != restart::boot_id());
 }
 
 const char *ota_state_name(esp_ota_img_states_t s) {
@@ -672,7 +696,7 @@ void partition_json(JsonObject o, const esp_partition_t *p) {
 
 // The last crash's summary, kept in flash until the next one: the task, the address and the
 // backtrace, which xtensa-esp32-elf-addr2line resolves against the ELF whose SHA prefix matches.
-void crash_json(JsonObject o) {
+__attribute__((noinline)) void crash_json(JsonObject o) {
   static esp_core_dump_summary_t sum;  // ~250 bytes: off the loop task's stack
   const esp_err_t check = esp_core_dump_image_check();
   if (check != ESP_OK) {
@@ -706,7 +730,7 @@ void crash_json(JsonObject o) {
   o["this_build"] = strncmp(elf, running, sizeof running - 1) == 0;
 }
 
-void build_device(JsonObject dev) {
+__attribute__((noinline)) void build_device(JsonObject dev) {
   const BootFacts facts = g_hooks.facts();
   dev["build"] = g_build;
   const esp_app_desc_t *app = esp_app_get_description();
@@ -726,6 +750,7 @@ void build_device(JsonObject dev) {
   dev["reset"] = g_hooks.reset_reason();
   dev["restart_cause"] = *restart::cause() ? restart::cause() : nullptr;
   dev["boots"] = restart::boots();
+  dev["boot_id"] = restart::boot_id();
   dev["p256_self_test"] = facts.p256_ok;
   dev["address_ok"] = facts.address_ok;
   dev["network_loaded"] = facts.network_loaded;
@@ -795,7 +820,7 @@ void build_device(JsonObject dev) {
 
 // What this build asks of the link and how long it holds things: the numbers the log lines and
 // the counters are read against.
-void build_settings(JsonObject o) {
+__attribute__((noinline)) void build_settings(JsonObject o) {
   const mesh::Settings m = mesh::settings();
   JsonObject link = o["link"].to<JsonObject>();
   link["interval_min_ms"] = m.interval_min_ms;
@@ -831,56 +856,53 @@ void build_settings(JsonObject o) {
   log["line_len"] = LOG_LINE_LEN;
 }
 
-// One document, built and streamed a section at a time so no more than one is in memory.
+// One document, built and streamed a section at a time so no more than one is in memory. A section
+// that ran out of memory is null and named in truncated[], never sent with entries missing.
 void send_debug() {
   Chunked out("application/json");
-  auto section = [&](const char *name, bool first) {
-    if (!first) out.print(',');
-    out.print('"');
+  char truncated[96] = "";
+  bool first = true;
+  auto section = [&](const char *name, JsonDocument &doc, bool built) {
+    out.print(first ? "{\"" : ",\"");
+    first = false;
     out.print(name);
     out.print("\":");
+    if (built && !doc.overflowed()) {
+      serializeJson(doc, out);
+      return;
+    }
+    out.print("null");
+    const size_t used = strlen(truncated);
+    snprintf(truncated + used, sizeof truncated - used, "%s\"%s\"", used ? "," : "", name);
   };
-  out.print('{');
-  {
-    JsonDocument doc;
-    build_device(doc.to<JsonObject>());
-    section("device", true);
-    serializeJson(doc, out);
+  JsonDocument doc;  // one, cleared between sections: one stack slot, one section's memory
+  build_device(doc.to<JsonObject>());
+  section("device", doc, true);
+  doc.clear();
+  build_settings(doc.to<JsonObject>());
+  section("settings", doc, true);
+  doc.clear();
+  build_status(doc);
+  section("status", doc, true);
+  doc.clear();
+  build_units(doc.to<JsonArray>());
+  section("units", doc, true);
+  doc.clear();
+  build_network(doc.to<JsonObject>());
+  section("network", doc, true);
+  doc.clear();
+  const bool built = build_commands(doc.to<JsonArray>());
+  section("commands", doc, built);
+  doc.clear();
+  out.print(R"(,"log":)");
+  write_log(out, false, 0, false);
+  out.print(R"(,"errors":)");
+  write_log(out, true, 0, false);
+  if (*truncated) {
+    out.print(R"(,"truncated":[)");
+    out.print(truncated);
+    out.print(']');
   }
-  {
-    JsonDocument doc;
-    build_settings(doc.to<JsonObject>());
-    section("settings", false);
-    serializeJson(doc, out);
-  }
-  {
-    JsonDocument doc;
-    build_status(doc);
-    section("status", false);
-    serializeJson(doc, out);
-  }
-  {
-    JsonDocument doc;
-    build_units(doc.to<JsonArray>());
-    section("units", false);
-    serializeJson(doc, out);
-  }
-  {
-    JsonDocument doc;
-    build_network(doc.to<JsonObject>());
-    section("network", false);
-    serializeJson(doc, out);
-  }
-  {
-    JsonDocument doc;
-    build_commands(doc.to<JsonArray>());
-    section("commands", false);
-    serializeJson(doc, out);
-  }
-  section("log", false);
-  write_log(out, false, 0);
-  section("errors", false);
-  write_log(out, true, 0);
   out.print('}');
 }
 

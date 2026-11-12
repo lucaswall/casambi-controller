@@ -72,13 +72,17 @@ struct JournalEntry {
   uint32_t latency_ms; // from the write to the report that completed it; 0 none
 };
 
-constexpr uint8_t kJournalEntries = 32;
+constexpr uint8_t kJournalEntries = 64;
 
 class CommandJournal {
  public:
-  // A new ticket: held. The oldest entry makes room, final or not.
+  // A new ticket: held. A full journal makes room by dropping, oldest first, a finished entry
+  // nobody asked for over the API (Home Assistant's, a group member's), then one still running,
+  // then a finished one of the API's, then the oldest of all: what an agent is still reading
+  // stays longest, and a group's members can never push out the group.
   void received(const Command &c, uint32_t now) {
-    JournalEntry &e = slots_[head_];
+    if (count_ == kJournalEntries) remove(victim());
+    JournalEntry &e = slots_[count_++];
     e = {};
     e.ticket = c.ticket;
     e.parent = c.parent;
@@ -90,8 +94,6 @@ class CommandJournal {
     e.brightness = c.light.brightness;
     e.outcome = Outcome::Held;
     e.at_ms = now;
-    head_ = static_cast<uint8_t>((head_ + 1) % kJournalEntries);
-    if (count_ < kJournalEntries) count_++;
   }
 
   void finish(uint32_t ticket, Outcome o, uint32_t now) {
@@ -139,16 +141,29 @@ class CommandJournal {
     if (e) e->children = static_cast<uint8_t>(e->children + n < 0xFF ? e->children + n : 0xFF);
   }
 
-  // A group command's end (confirm.h retires it): how many members showed the state. ended: the
-  // session ended first.
-  void group_done(uint32_t ticket, uint32_t now, uint8_t reached, bool ended) {
+  // A command whose last awaited units went to a newer command; reached: the units that showed the
+  // state or were there already.
+  void replaced(uint32_t ticket, uint32_t now, uint8_t reached) {
+    JournalEntry *e = live(ticket);
+    if (!e) return;
+    e->reached = reached;
+    finish(ticket, Outcome::Replaced, now);
+  }
+
+  // A group command's end (confirm.h retires it): how many members showed the state, and how many
+  // a newer command took over. ended: the session ended first.
+  void group_done(uint32_t ticket, uint32_t now, uint8_t reached, uint8_t replaced, bool ended) {
     JournalEntry *e = live(ticket);
     if (!e) return;
     e->reached = reached;
     if (ended) {
       finish(ticket, Outcome::SessionEnded, now);
+    } else if (reached >= e->tracked) {
+      finish(ticket, Outcome::Confirmed, now);
+    } else if (replaced && reached + replaced >= e->tracked) {
+      finish(ticket, Outcome::Replaced, now);
     } else {
-      finish(ticket, reached >= e->tracked ? Outcome::Confirmed : Outcome::Partial, now);
+      finish(ticket, Outcome::Partial, now);
     }
   }
 
@@ -164,10 +179,7 @@ class CommandJournal {
   uint8_t count() const { return count_; }
 
   // Index 0 is the oldest held.
-  const JournalEntry &at(uint8_t index) const {
-    const uint8_t oldest = static_cast<uint8_t>((head_ + kJournalEntries - count_) % kJournalEntries);
-    return slots_[(oldest + index) % kJournalEntries];
-  }
+  const JournalEntry &at(uint8_t index) const { return slots_[index]; }
 
  private:
   // Not final yet: the first final outcome stands. A later event for a final ticket, or for one
@@ -177,8 +189,23 @@ class CommandJournal {
     return e && !is_final(e->outcome) ? e : nullptr;
   }
 
+  uint8_t victim() const {
+    for (int pass = 0; pass < 3; pass++) {
+      for (uint8_t i = 0; i < count_; i++) {
+        const bool api = slots_[i].source == Command::Source::Web;
+        const bool done = is_final(slots_[i].outcome);
+        if ((pass == 0 && !api && done) || (pass == 1 && !api) || (pass == 2 && done)) return i;
+      }
+    }
+    return 0;
+  }
+
+  void remove(uint8_t i) {
+    for (uint8_t j = i; j + 1 < count_; j++) slots_[j] = slots_[j + 1];
+    count_--;
+  }
+
   JournalEntry slots_[kJournalEntries] = {};
-  uint8_t head_ = 0;
   uint8_t count_ = 0;
 };
 

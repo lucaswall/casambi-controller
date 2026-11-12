@@ -253,6 +253,34 @@ void test_the_observer_hears_an_entry_a_newer_command_took_over() {
   TEST_ASSERT_EQUAL_UINT8(1, c.count());
 }
 
+// The reviewer's case: a group with an already-on member; a newer command takes the one it awaited.
+// The entry still watches the already-on member, but nothing left can confirm it.
+void test_a_group_whose_awaited_member_is_taken_over_is_replaced_at_once() {
+  g_settled.clear();
+  Confirmations c;
+  c.observe(note_settled);
+  c.on_sent(bit(1), bit(2), 1000, kOn, group(1, 5), none);
+  c.on_sent(bit(1), 0, 1100, kOff, light(1, false), none);
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+  TEST_ASSERT_EQUAL(Settled::Replaced, g_settled[0].first);
+  report(c, 2, 1200, Expect::Kind::On);  // the already-on member reports: no second word
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+}
+
+// Some members taken over, the rest reporting: replaced, and not counted as confirmed.
+void test_a_group_partly_taken_over_then_reported_is_replaced() {
+  g_settled.clear();
+  Confirmations c;
+  c.observe(note_settled);
+  c.on_sent(bit(1) | bit(2), 0, 1000, kOn, group(1, 5), none);
+  c.on_sent(bit(1), 0, 1100, kOff, light(1, false), none);
+  TEST_ASSERT_EQUAL_UINT32(0, g_settled.size());
+  report(c, 2, 1150, Expect::Kind::On);
+  TEST_ASSERT_EQUAL_UINT32(1, g_settled.size());
+  TEST_ASSERT_EQUAL(Settled::Replaced, g_settled[0].first);
+  TEST_ASSERT_EQUAL_UINT32(0, c.counts().confirmed);
+}
+
 void test_a_partial_report_tells_the_observer_nothing() {
   g_settled.clear();
   Confirmations c;
@@ -283,5 +311,7 @@ int main() {
   RUN_TEST(test_the_observer_hears_a_confirmation_with_its_latency);
   RUN_TEST(test_the_observer_hears_an_entry_a_newer_command_took_over);
   RUN_TEST(test_a_partial_report_tells_the_observer_nothing);
+  RUN_TEST(test_a_group_whose_awaited_member_is_taken_over_is_replaced_at_once);
+  RUN_TEST(test_a_group_partly_taken_over_then_reported_is_replaced);
   return UNITY_END();
 }

@@ -13,15 +13,21 @@ them and `src/web.cpp` to the same list of routes.
 
 ## Ground rules
 
-- **Name the board by its own name.** A request whose `Host` is neither the board's `.local`
-  name nor its IP is refused with 403: that is what stops a DNS-rebinding page from reading the
-  API. `curl http://<board-ip>/api` works; a hostname the board does not know does not.
+- **Name the board by its own name.** The `Host` must be the board's IP, or its hostname bare or
+  with `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` (any port). Anything
+  else gets a plain-text 403: that is what stops a DNS-rebinding page from reading the API.
 - **No authentication.** Anything on the local network can read and act. A browser `POST` from
-  another origin is refused.
-- **JSON everywhere** except `/`, `/log` and `/errors`. A value that does not exist yet is `null`,
-  never `0`: a light that has not reported has no brightness, not brightness 0.
-- **One request at a time.** The server runs on the main loop beside MQTT and OTA. Poll every few
-  seconds, not in a tight loop. `GET /api/debug` takes the longest, a few hundred ms.
+  another origin gets a JSON 403.
+- **JSON everywhere** except `/`, `/log`, `/errors` and the plain-text 403 and 503 (`low memory`)
+  replies. Light state and measurements that do not exist yet are `null`, not `0`: a light that has
+  not reported has no brightness, and an unheard RSSI is `null`. A few fields use a sentinel
+  instead: `link.gateway_unit` is `-1` when unknown, `link.via_unit` is `-1` for the network
+  address and `-2` for none, `heard[].unit` is `-1` for the network's own advertisement. Link
+  figures (`session_s`, `mtu`, `interval_ms`, ...) read `0` while the link is down, and the
+  latency counters `0` before the first confirmation.
+- **One request at a time.** The server runs on the main loop beside MQTT and OTA. Poll every
+  second or two, not in a tight loop. `GET /api/debug` takes the longest. A reply still being sent
+  after 30 s is cut off.
 - **What the replies carry is private.** Unit and scene names, addresses and IPs come back in
   plain text. Never paste a reply into an issue, a commit or a tracked file without scrubbing it
   ([RULE 0](../CLAUDE.md)).
@@ -31,34 +37,36 @@ them and `src/web.cpp` to the same list of routes.
 | Endpoint | What it gives |
 |----------|---------------|
 | `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` |
-| `GET /api/units` | Every unit, light or not: raw state bytes, flags, priority, battery, overheat, report age |
-| `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys |
-| `GET /api/commands` | The last 32 commands and what became of each; `?ticket=N` for one |
+| `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority, battery, overheat, report age |
+| `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
+| `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
 | `GET /api/log` | The log as JSON lines; `?since=N` for newer lines only; `?errors=1` for the fault ring |
 | `GET /api/debug` | Everything in one document, for a bug report (below) |
 | `GET /log`, `GET /errors` | The same rings as plain text |
 
 `link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
-`ready`, `waiting to retry`, `paused`. Commands go out only in `ready`.
+`ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
 
 ### Following the log
 
-Every line has a `seq`. Pass the reply's `next` as `since=` on the following call to read only
-what is new:
+Every line has a `seq`, and every reply the `boot` it came from. Pass the reply's `next` as
+`since=` and its `boot` as `boot=` on the following call to read only what is new:
 
 ```sh
-next=0
-while sleep 5; do
-  r=$(curl -s "http://<board>/api/log?since=$next")
+next=0 boot=0
+while sleep 2; do
+  r=$(curl -s "http://<board>/api/log?since=$next&boot=$boot") || continue
   echo "$r" | jq -r '.lines[] | "\(.uptime_s)s \(.text)"'
-  next=$(echo "$r" | jq .next)
+  n=$(echo "$r" | jq -e .next) && b=$(echo "$r" | jq -e .boot) && next=$n boot=$b
 done
 ```
 
-A line that repeats is collapsed into one with a count, and moves to a new `seq`, so a repeat
-comes back with its new `repeats`. `gap: true` means lines after your `since` left the ring before
-you read them; the log holds 64 lines and the fault ring 16. `restarted: true` means your `since`
-is from before a reboot, and the lines start over from the oldest held.
+A line repeated back to back is collapsed into one with a count, and moves to a new `seq`, so a
+repeat comes back with its new `repeats`. `gap: true` means lines after your `since` left the ring
+before you read them; the log holds 64 lines and the fault ring 16. `restarted: true` means the
+board rebooted since your last call (your `boot` differs, or your `since` is past every line), and
+the lines start over from the oldest held. The sequence numbers start again at every boot, so
+pass `boot=`: without it, a reboot that logged more lines than your `since` goes unnoticed.
 
 ### The debug document
 
@@ -66,24 +74,26 @@ is from before a reboot, and the lines start over from the oldest held.
 
 | Section | Contents |
 |---------|----------|
-| `device` | Build, ELF SHA prefix, IDF and core versions, chip, uptime, reset reason, `restart_cause`, `boots` since power-on, the P-256 self-test, `clock` (NTP, UTC), `memory` (heap, largest block, task stacks), `ota` (running and other slot, their state and build), `filesystem`, `wifi`, `mqtt`, `crash` |
-| `settings` | What this build asks of the link (interval, supervision, TX power, timeouts) and its policy constants (settle, RSSI gate, node cool-down, command hold and confirmation windows) |
-| `status`, `units`, `network`, `commands` | As their endpoints |
-| `log`, `errors` | Both rings, as `/api/log` returns them |
+| `device` | Build, ELF SHA prefix, IDF and core versions, chip, uptime, reset reason, `restart_cause`, `boots`, `boot_id`, the P-256 self-test, `clock` (NTP, UTC), `memory` (heap, largest block, task stacks), `ota` (running and other slot, their state and build), `filesystem`, `wifi`, `mqtt`, `crash` |
+| `settings` | `link`: what this build asks of the link (interval, supervision, TX power, timeouts); `policy`: settle, RSSI gate and node constants; `commands`: hold, confirmation and journal sizes; `log`: ring sizes |
+| `status`, `network` | As their endpoints |
+| `units`, `commands` | The arrays `/api/units` and `/api/commands` carry |
+| `log`, `errors` | Both rings, as `/api/log` returns them from the start |
+| `truncated` | Present only when a section ran out of memory: its name; that section is `null` |
 
 **`restart_cause`** names a restart the firmware did on purpose: `asked for over the web API`,
 `the network changed in the cloud`, `an OTA update`, `an OTA upload failed`, `the main loop
-stalled` or `the mesh task stalled`.
-It is `null` after a power-on, a crash, a hardware watchdog or the reset button; `reset` says
-which of those it was.
+stalled` or `the mesh task stalled`. It is `null` after a power-on, a brownout, a crash, a
+hardware watchdog or the reset button; `reset` says which of those it was. `boots` counts boots
+since the last power-on or brownout: a crash loop shows here.
 
 **`crash`** is the last crash's summary, kept in flash until the next crash: the task, the program
 counter, the exception cause and the backtrace. If `this_build` is true, resolve the addresses
-against the ELF that was flashed:
+against the ELF of the environment that was flashed (`esp32` over USB, `esp32-ota` over WiFi):
 
 ```sh
 ~/.platformio/packages/toolchain-xtensa-esp-elf/bin/xtensa-esp32-elf-addr2line -pfiaC \
-  -e .pio/build/esp32/firmware.elf 0x400d1234 0x400d5678
+  -e .pio/build/esp32-ota/firmware.elf 0x400d1234 0x400d5678
 ```
 
 `elf_sha256` is the start of `sha256sum` of that ELF. A crash from an older build needs that
@@ -99,57 +109,67 @@ build's ELF.
 | `POST /api/reconnect` | none: end the Bluetooth session and start over |
 | `POST /api/connect` | `via=<unit id>` heard as a node, or `via=network` |
 | `POST /api/survey` | none: listen for every advertiser for ~10 s; read `heard[]` after |
-| `POST /api/refresh` | none: fetch the network from the Casambi cloud; a changed network reboots the board |
+| `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last, and not while an OTA image is on probation); a changed network reboots the board |
 | `POST /api/reboot` | none (below) |
 
-Parameters go in the query string. Every reply is
+Parameters go in the query string. Light, group and scene commands reply
 
 ```json
 {"ok": true, "ticket": 42, "state": "sent", "message": "sent"}
 ```
 
-or, refused, `{"ok": false, "ticket": null, "error": "..."}` with 400 (bad parameter), 404 (no
-such light, group or scene) or 503 (not taken; the reason is in the fault ring).
+with 200 `sent` while the link is up, or 202 `held` (the link is down) or `settling` (it is back,
+and the units' first reports are being read, 4 s at most). The other actions reply 202 with
+`"ticket": null`. A refusal is `{"ok": false, "ticket": null, "error": "..."}` with 400 (bad
+parameter), 403 (another origin), 404 (no such light, group, scene or ticket) or 503 (not taken:
+the queue was full, or the radio task never started). A 503 carries the refused command's ticket.
 
 ### Did the light change?
 
-`200 sent` means the command was handed to the radio task while the link was up, not that the
-light changed. `202 held` means the link is down: the command waits up to 15 s and goes out if
-the link is back by then. Either way, follow the ticket:
+`sent` means the command was handed to the radio task while the link was up, not that the light
+changed. `held` means it waits for the link, 15 s at most. Either way, follow the ticket to a
+final outcome:
 
 ```sh
-t=$(curl -s -X POST "http://<board>/api/light?id=12&state=on&brightness=128" | jq .ticket)
-until r=$(curl -s "http://<board>/api/commands?ticket=$t") && [ "$(echo "$r" | jq .final)" = true ]; do
+r=$(curl -s -X POST "http://<board>/api/light?id=12&state=on&brightness=128")
+t=$(echo "$r" | jq -e .ticket) || { echo "$r"; exit 1; }
+for i in $(seq 60); do
+  r=$(curl -s "http://<board>/api/commands?ticket=$t")
+  [ "$(echo "$r" | jq '.final == true or .ok == false')" = true ] && break
   sleep 0.5
 done
-echo "$r" | jq '{outcome, latency_ms, tracked, reached}'
+echo "$r" | jq '{outcome, latency_ms, tracked, reached, error}'
 ```
 
 | `outcome` | Final | Meaning |
 |-----------|-------|---------|
-| `held` | no | Waiting for the link, the state burst after a reconnect, or its turn |
-| `awaiting` | no | Written; waiting for the target's own state report |
-| `confirmed` | yes | Every tracked unit reported the commanded state; `latency_ms` is write to report |
-| `partial` | yes | A group: `reached` of `tracked` members showed it; the rest got their own command (`children`), each with its own ticket naming this one as `parent` |
-| `unconfirmed` | yes | No matching report within 2 s; the page marks the light |
+| `held` | no | Waiting for the link, the units' first reports after a reconnect, or its turn |
+| `awaiting` | no | Written; waiting for the target's own state report, 2 s at most |
+| `confirmed` | yes | Every tracked unit reported the commanded state or was already in it; `latency_ms` is write to the last report |
 | `already` | yes | Written, but every tracked unit already showed that state |
+| `partial` | yes | A group: `reached` of `tracked` members showed it. Each member that missed and that no newer command or scene has named since gets its own command (`children`), with its own ticket naming this one as `parent` |
+| `unconfirmed` | yes | A light: no matching report within 2 s; the page marks it |
 | `sent` | yes | Written with nothing to check it against: a scene, or units offline by their last report |
-| `superseded` | yes | Replaced before it was written by a newer command for the same target |
-| `replaced` | yes | Written, then a newer command for the same units took over before they reported |
-| `expired` | yes | Held for 15 s and the link did not come back |
-| `overflow` | yes | Pushed out of a full queue or confirmation table |
-| `session_ended` | yes | Written, but the session ended before the report |
+| `superseded` | yes | Replaced before it was written by a newer command for the same light, or by a group or All command covering it |
+| `replaced` | yes | Written, then a newer command took over the units it was still waiting for; `reached` counts the ones that had shown it |
+| `expired` | yes | Held for 15 s without the link coming back (judged within a few seconds of that) |
+| `overflow` | yes | Pushed out of a full queue, or, for a single light, out of the full confirmation table |
+| `session_ended` | yes | Written, but the session ended before the reports |
 | `invalid` | yes | Named nothing this network has |
-| `refused` | yes | Never taken: no network loaded yet, or the hand-off queue was full |
+| `refused` | yes | Never taken: the queue was full, or the radio task never started |
 
-Only `confirmed` (and `already`) mean the light was seen in that state. Home Assistant's commands
-appear here too, with `source: mqtt`.
+Only `confirmed` and `already` mean the light was seen in that state. `children` also counts the
+on/off-only lights a group switches off one by one, whatever the group's outcome. Home
+Assistant's commands appear here too, with `source: mqtt`. The journal keeps 64; when full it
+drops finished commands from Home Assistant and group members first, then unfinished ones, and an
+API ticket last.
 
 ### Rebooting
 
-`POST /api/reboot` answers 202 and reboots half a second later. The Bluetooth session is ended
-first, so the unit frees its connection slot at once rather than after a supervision timeout.
-When it is back on the network, its `restart_cause` reads `asked for over the web API`.
+`POST /api/reboot` answers 202 and starts the reboot half a second later. The Bluetooth session
+is ended first, so the unit frees its connection slot at once rather than after a supervision
+timeout; that can take a few seconds on a poor link, 8 s at most. When the board is back on the
+network, its `restart_cause` reads `asked for over the web API`.
 
 Within 60 s of an OTA update the new image is still on probation, and a restart before it is
 kept goes back to the previous one. A reboot asked for over the API keeps the new image first,
@@ -164,4 +184,4 @@ which image comes back.
    read the change.
 3. Act only as this repository's `CLAUDE.md` allows (RULE 1), and follow every ticket to a final
    outcome rather than trusting `sent`.
-4. Read `/api/log?since=` while you work, and `GET /api/debug` when something looks wrong.
+4. Follow `/api/log?since=` while you work, and read `GET /api/debug` when something looks wrong.

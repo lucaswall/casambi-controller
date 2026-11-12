@@ -48,8 +48,8 @@ services — to verify the command path end to end.
 
 `docs/api.md` is the reference, and the board describes itself at `GET /api` and
 `GET /openapi.json`. To check the board: `/api/status`, `/api/debug`, and `/api/log?since=N` to
-follow the log. To act: every action replies with a ticket; follow `GET /api/commands?ticket=N`
-until `final` before saying a light changed. `POST /api/reboot` reboots it cleanly. Replies carry
+follow the log. To act: light, group and scene commands reply with a ticket; follow
+`GET /api/commands?ticket=N` until `final`, and say a light changed only on `confirmed` or `already`. `POST /api/reboot` reboots it cleanly. Replies carry
 unit names and addresses: scrub them before they reach any tracked file or issue (RULE 0).
 
 ## Two things that must not change

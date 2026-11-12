@@ -36,6 +36,7 @@ struct Sent {
   Expect what;
   Command cmd;
   uint8_t tracked;  // units expected or found already there when it was sent
+  uint64_t replaced;  // expected units a newer command took over before they reported
 };
 
 inline bool is_group(const Command &c) { return c.kind == Command::Kind::Group || c.kind == Command::Kind::All; }
@@ -64,7 +65,8 @@ struct ConfirmCounts {
 };
 
 // What became of an entry, beyond what the callbacks below are handed: every unit it awaited showed
-// the state (with the latency of the last), or a newer command took over all of its units.
+// the state (with the latency of the last), or the last of the units it awaited went to a newer
+// command (Sent::replaced says which), the rest having shown it or been there already.
 enum class Settled : uint8_t { Confirmed, Replaced };
 using SettledFn = void (*)(const Sent &, Settled, uint32_t latency_ms);
 
@@ -79,12 +81,17 @@ class Confirmations {
     const uint64_t units = expect | noop;
     if (!units) return;
     for (uint8_t i = 0; i < count_;) {
-      slots_[i].expect &= ~units;
-      slots_[i].noop &= ~units;
-      if (slots_[i].expect | slots_[i].noop) {
+      Sent &s = slots_[i];
+      const uint64_t taken = s.expect & units;
+      s.replaced |= taken;
+      s.expect &= ~units;
+      s.noop &= ~units;
+      // Its last awaited units went to the newer command: whatever already-there members it still
+      // watches, nothing left can confirm it.
+      if (taken && !s.expect) tell(s, Settled::Replaced, 0);
+      if (s.expect | s.noop) {
         i++;
       } else {
-        tell(slots_[i], Settled::Replaced, 0);
         remove(i);
       }
     }
@@ -98,7 +105,7 @@ class Confirmations {
         gone(take(i));
       }
     }
-    slots_[count_++] = {expect, noop, now, what, cmd, static_cast<uint8_t>(popcount(units))};
+    slots_[count_++] = {expect, noop, now, what, cmd, static_cast<uint8_t>(popcount(units)), 0};
   }
 
   bool awaited(uint8_t index) const {
@@ -127,8 +134,9 @@ class Confirmations {
           s.expect &= ~bit;
           latency = static_cast<int32_t>(at - s.sent_at);
           if (!s.expect) {
-            confirmed(static_cast<uint32_t>(latency));
-            tell(s, Settled::Confirmed, static_cast<uint32_t>(latency));
+            // Some of its units went to a newer command first: not every one showed this state.
+            if (!s.replaced) confirmed(static_cast<uint32_t>(latency));
+            tell(s, s.replaced ? Settled::Replaced : Settled::Confirmed, static_cast<uint32_t>(latency));
           }
         }
       }
