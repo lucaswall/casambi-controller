@@ -78,6 +78,7 @@ void send_status() {
   number_or_null(link["gateway_rssi"], s.gateway_rssi != 0, s.gateway_rssi);
   number_or_null(link["link_rssi"], s.link_rssi != 0, s.link_rssi);
   link["session_s"] = s.session_ms / 1000;
+  link["valid_rx_age_s"] = s.valid_rx_age_ms / 1000;
   link["longest_s"] = s.longest_session_ms / 1000;
   link["last_reconnect_ms"] = s.last_reconnect_ms;
   link["attempts"] = s.attempts;

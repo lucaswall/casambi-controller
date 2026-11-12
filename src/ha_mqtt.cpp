@@ -181,7 +181,7 @@ void on_message(char *topic, uint8_t *payload, unsigned int len) {
     return;
   }
   c.id = id;
-  mesh::submit(c);
+  if (!mesh::submit(c)) logerror("mqtt", "command on %s dropped", topic);
 }
 
 bool connect() {

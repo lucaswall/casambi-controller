@@ -44,7 +44,14 @@ constexpr uint32_t kAdvertiserTtlMs = 300000;
 constexpr uint32_t kWriteRetryMs = 200;
 constexpr size_t kRxMax = 244;  // a notification's payload at an MTU of 247
 constexpr UBaseType_t kRxDepth = 24;
-constexpr UBaseType_t kCmdDepth = 16;
+constexpr UBaseType_t kCmdDepth = kPendingCommands;
+// A session shorter than this counts as a failed attempt: a gateway that accepts the session and
+// then ends it would otherwise be redialled at once, forever, and never rescanned.
+constexpr uint32_t kStableMs = 30000;
+// The gateway reports every unit right after authentication; held commands wait for it.
+constexpr uint32_t kSettleMaxMs = 1000;
+constexpr uint32_t kSettleQuietMs = 150;
+constexpr uint8_t kDesyncAfter = 8;  // packets in a row failing their MAC: the keys no longer match
 constexpr uint32_t kStackBytes = 12288;
 // Above the loop task's 1 so a busy web request cannot starve the session; it blocks on its
 // queues almost all the time. Core 1, away from the WiFi and Bluetooth host tasks on core 0.
@@ -97,7 +104,9 @@ uint32_t g_out_counter = 0;
 uint16_t g_origin = 1;
 PendingCommands g_pending;
 uint8_t g_failures_in_row = 0;
-uint32_t g_ready_since = 0;
+uint8_t g_bad_in_row = 0;
+std::atomic<uint32_t> g_ready_since{0};
+std::atomic<uint32_t> g_last_valid_rx{0};
 uint32_t g_dropped_at = 0;
 bool g_was_dropped = false;
 uint32_t g_last_rssi = 0;
@@ -206,11 +215,14 @@ void on_notify(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
   if (xQueueSend(g_rx, &rx, 0) != pdTRUE) g_rx_overflow++;
 }
 
-// Commands that arrive while there is no session wait in g_pending, never in the queue, so
-// the queue cannot fill during an outage.
+// Every command goes through g_pending: the latest per light replaces one still waiting (a
+// slider drag sends dozens), and the queue cannot fill during an outage.
 void absorb_commands() {
   Command c;
   while (xQueueReceive(g_cmd, &c, 0) == pdTRUE) g_pending.push(c);
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_stats.pending = g_pending.count();
+  g_stats.pending_dropped = g_pending.dropped();
 }
 
 // Waits, keeping the heartbeat, the command queue and the stop requests alive.
@@ -225,10 +237,13 @@ void idle(uint32_t ms) {
 
 void hang_up() {
   g_ready = false;
-  if (g_client->isConnected()) {
-    g_client->disconnect();
-    const uint32_t start = millis();
-    while (!g_link_lost && !elapsed(millis(), start, 3000)) vTaskDelay(pdMS_TO_TICKS(20));
+  if (g_client->isConnected()) g_client->disconnect();
+  // On a bad link the disconnect can take a whole supervision timeout, and NimBLE refuses the next
+  // connect until it lands, even one an earlier call stopped waiting for.
+  const uint32_t start = millis(), limit = kSupervision * 10u + 1000u;
+  while (g_client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE && !elapsed(millis(), start, limit)) {
+    beat();
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
   g_chr = nullptr;
 }
@@ -277,6 +292,7 @@ bool connect() {
     target = g_target;
   }
   g_link_lost = false;
+  g_disconnect_reason = 0;
   xQueueReset(g_rx);
   const uint32_t start = millis();
   if (!g_client->connect(target, true, false, true)) {
@@ -415,7 +431,12 @@ void handle(const Rx &rx) {
     g_stats.packets_in++;
     if (n < 1) g_stats.bad_packets++;
   }
-  if (n < 1) return;
+  if (n < 1) {
+    if (g_bad_in_row < 255) g_bad_in_row++;
+    return;
+  }
+  g_bad_in_row = 0;
+  g_last_valid_rx = millis();
   if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;  // switch events, config echoes
   std::lock_guard<std::mutex> hold(g_model);
   const bool whole = parse_unit_states(body + 1, static_cast<size_t>(n - 1), [](const UnitReport &r) {
@@ -450,11 +471,14 @@ void log_side_counters() {
   }
 }
 
-// The session until it ends; returns whether it ended on its own (a drop).
-bool serve() {
+// Asked: pause or reconnect. WriteFailed is this controller hanging up a live link: not a drop.
+enum class End : uint8_t { Asked, Dropped, Desynchronised, WriteFailed };
+
+End serve() {
   set_phase(Phase::Ready);
-  g_failures_in_row = 0;
   g_ready_since = millis();
+  g_last_valid_rx = g_ready_since.load();  // the authentication answer
+  g_bad_in_row = 0;
   g_ready = true;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -465,30 +489,33 @@ bool serve() {
     if (g_was_dropped) logline("mesh", "back %ums after the drop", (unsigned)g_stats.last_reconnect_ms);
   }
   g_was_dropped = false;
-  Command c;
-  while (g_pending.pop(millis(), c)) {
-    if (!execute(c)) {
-      g_pending.push(c);
-      break;
-    }
+  // A held channel command builds on its unit's state, so that report goes first.
+  Rx rx;
+  const uint32_t settle = millis();
+  while (!g_link_lost && !elapsed(millis(), settle, kSettleMaxMs) &&
+         xQueueReceive(g_rx, &rx, pdMS_TO_TICKS(kSettleQuietMs)) == pdTRUE) {
+    beat();
+    handle(rx);
   }
   g_last_rssi = 0;
   for (;;) {
     beat();
     log_side_counters();
-    if (g_link_lost) return true;
-    if (g_pause || g_reconnect) return false;
-    Rx rx;
-    if (xQueueReceive(g_rx, &rx, pdMS_TO_TICKS(20)) == pdTRUE) {
+    if (g_link_lost) return End::Dropped;
+    if (g_pause || g_reconnect) return End::Asked;
+    if (g_bad_in_row >= kDesyncAfter) return End::Desynchronised;
+    if (g_failures_in_row && elapsed(millis(), g_ready_since, kStableMs)) g_failures_in_row = 0;
+    absorb_commands();
+    // One command per pass, notifications drained between them: the gateway answers each with
+    // unit states, and a burst written back to back would overflow g_rx.
+    if (xQueueReceive(g_rx, &rx, g_pending.count() ? 0 : pdMS_TO_TICKS(20)) == pdTRUE) {
       handle(rx);
       while (xQueueReceive(g_rx, &rx, 0) == pdTRUE) handle(rx);
     }
-    while (!g_link_lost && xQueueReceive(g_cmd, &c, 0) == pdTRUE) {
-      if (!execute(c)) {
-        g_pending.push(c);
-        logerror("mesh", "a write failed; the command is held for the next session");
-        return true;
-      }
+    Command c;
+    if (!g_link_lost && g_pending.pop(millis(), c) && !execute(c)) {
+      g_pending.push(c);
+      return g_link_lost ? End::Dropped : End::WriteFailed;
     }
     if (elapsed(millis(), g_last_rssi, kRssiEveryMs)) {
       g_last_rssi = millis();
@@ -499,17 +526,34 @@ bool serve() {
   }
 }
 
-void ended(bool dropped) {
+void ended(End end) {
   const uint32_t lasted = millis() - g_ready_since;
+  const unsigned secs = lasted / 1000;
   const int reason = g_disconnect_reason;
+  if (end == End::Dropped || end == End::Desynchronised) {
+    g_dropped_at = millis();
+    g_was_dropped = true;
+  }
   std::lock_guard<std::mutex> hold(g_stats_lock);
   g_stats.link_rssi = 0;
   if (lasted > g_stats.longest_session_ms) g_stats.longest_session_ms = lasted;
-  if (!dropped) return;
-  g_stats.drops++;
-  snprintf(g_stats.last_disconnect, sizeof g_stats.last_disconnect, "%s (0x%x) after %us", reason_name(reason),
-           reason, (unsigned)(lasted / 1000));
-  logerror("mesh", "link lost: %s", g_stats.last_disconnect);
+  char *text = g_stats.last_disconnect;
+  const size_t cap = sizeof g_stats.last_disconnect;
+  switch (end) {
+    case End::Asked:
+      return;
+    case End::Dropped:
+      snprintf(text, cap, "%s (0x%x) after %us", reason_name(reason), reason, secs);
+      break;
+    case End::Desynchronised:
+      snprintf(text, cap, "session desynchronised: %u bad MACs in a row, after %us", (unsigned)kDesyncAfter, secs);
+      break;
+    case End::WriteFailed:
+      snprintf(text, cap, "a write failed on a live link; hung up after %us", secs);
+      break;
+  }
+  if (end != End::WriteFailed) g_stats.drops++;
+  logerror("mesh", "session ended: %s", text);
 }
 
 void task(void *) {
@@ -528,17 +572,15 @@ void task(void *) {
       have_target = g_have_target;
     }
     const bool rescan = !have_target || (g_failures_in_row > 0 && g_failures_in_row % kRescanAfter == 0);
-    bool dropped = false;
+    bool backoff = true;
     if ((!rescan || scan()) && connect() && handshake()) {
-      dropped = serve();
-      ended(dropped);
-      if (dropped) {
-        g_dropped_at = millis();
-        g_was_dropped = true;
-      }
+      const End end = serve();
+      ended(end);
+      backoff = end != End::Asked && !elapsed(millis(), g_ready_since, kStableMs);
+      if (backoff && g_failures_in_row < 255) g_failures_in_row++;
     }
     hang_up();
-    if (dropped || g_pause) continue;
+    if (!backoff || g_pause) continue;
     set_phase(Phase::Backoff);
     const size_t steps = sizeof kBackoffMs / sizeof kBackoffMs[0];
     idle(kBackoffMs[g_failures_in_row < steps ? g_failures_in_row : steps - 1]);
@@ -585,12 +627,16 @@ void begin(Network *network, const uint8_t address[6]) {
 
 bool started() { return g_task != nullptr; }
 
-void submit(const Command &c) {
+bool submit(const Command &c) {
   if (!g_cmd) {
     logerror("mesh", "no network loaded yet; command dropped");
-  } else if (xQueueSend(g_cmd, &c, 0) != pdTRUE) {
-    logerror("mesh", "command queue full; command dropped");
+    return false;
   }
+  if (xQueueSend(g_cmd, &c, 0) != pdTRUE) {
+    logerror("mesh", "command queue full; command dropped");
+    return false;
+  }
+  return true;
 }
 
 void reconnect() { g_reconnect = true; }
@@ -603,16 +649,20 @@ Stats stats() {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     s = g_stats;
   }
-  s.session_ms = g_ready ? millis() - g_ready_since : 0;
-  s.pending = g_pending.count();
-  s.pending_dropped = g_pending.dropped();
+  // Every stamp is loaded before the clock is read: the mesh task can preempt this one and stamp
+  // a later time, and the age would wrap to some 49 days.
+  const bool ready = g_ready;
+  const uint32_t since = g_ready_since, valid_rx = g_last_valid_rx;
+  const uint32_t now = millis();
+  s.session_ms = ready ? now - since : 0;
+  s.valid_rx_age_ms = ready ? now - valid_rx : 0;
   return s;
 }
 
 uint8_t advertisers(Advertiser *out, uint8_t cap) {
   uint8_t n = 0;
-  const uint32_t now = millis();
   std::lock_guard<std::mutex> hold(g_stats_lock);
+  const uint32_t now = millis();
   for (const AdvSlot &s : g_adv) {
     if (!s.used || elapsed(now, s.seen, kAdvertiserTtlMs) || n == cap) continue;
     Advertiser &a = out[n++];
@@ -635,7 +685,10 @@ uint8_t advertisers(Advertiser *out, uint8_t cap) {
 
 bool ready() { return g_ready; }
 
-uint32_t heartbeat_age_ms() { return millis() - g_heartbeat; }
+uint32_t heartbeat_age_ms() {
+  const uint32_t last = g_heartbeat;  // before millis(): a beat landing between them wraps the age
+  return millis() - last;
+}
 
 uint64_t take_changed() { return g_changed.exchange(0); }
 

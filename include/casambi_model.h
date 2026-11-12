@@ -49,7 +49,7 @@ struct Unit {
   uint16_t type_id;
   int8_t type;  // index into Network::types, -1 when the cloud had no definition for it
   uint8_t raw[kMaxState];
-  bool reported;  // a state has arrived from the mesh since the link came up
+  bool reported;  // a state has arrived from the mesh, or been sent to it, since boot
   bool online;
   bool on;
 };
@@ -215,6 +215,10 @@ inline Action plan_light(const Unit &u, const FixtureType &t, int channel, const
   uint8_t base[kMaxState];
   if (u.reported) {
     memcpy(base, u.raw, kMaxState);
+  } else if (channel >= 0) {
+    // As casambi-bt's setControlValue: the other channel stays off rather than jumping to its
+    // fixture default (full brightness on a 2xDIM).
+    memset(base, 0, kMaxState);
   } else {
     default_state(t, base);
   }

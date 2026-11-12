@@ -167,12 +167,23 @@ void test_a_channel_turned_on_keeps_its_level_or_goes_full() {
   TEST_ASSERT_FALSE(plan_light(unit(3, {0, 0}), t, 2, {true, -1}).valid);
 }
 
-void test_a_unit_never_reported_starts_from_its_defaults() {
+// casambi-bt's setControlValue starts from zeros; getStateAsBytes fills unset controls with defaults.
+void test_a_channel_never_reported_starts_from_zeros() {
   Unit u = unit(3, {0, 0});
   u.reported = false;
   const Action a = plan_light(u, two_channel(), 0, {true, 0x10});
   TEST_ASSERT_EQUAL_HEX8(0x10, a.payload[0]);
-  TEST_ASSERT_EQUAL_HEX8(0xFF, a.payload[1]);
+  TEST_ASSERT_EQUAL_HEX8(0x00, a.payload[1]);
+}
+
+void test_a_whole_unit_never_reported_starts_from_its_defaults() {
+  FixtureType t = ted();
+  t.control[0].def = 1;
+  Unit u = unit(12, {0, 0});
+  u.reported = false;
+  const Action a = plan_light(u, t, -1, {true, 200});
+  TEST_ASSERT_EQUAL_HEX8(0x21, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x03, a.payload[1]);
 }
 
 void test_consecutive_channel_commands_build_on_each_other() {
@@ -217,7 +228,8 @@ int main() {
   RUN_TEST(test_off_is_level_zero_for_a_dimmer_and_state_for_a_switch);
   RUN_TEST(test_a_channel_changes_only_its_own_bits);
   RUN_TEST(test_a_channel_turned_on_keeps_its_level_or_goes_full);
-  RUN_TEST(test_a_unit_never_reported_starts_from_its_defaults);
+  RUN_TEST(test_a_channel_never_reported_starts_from_zeros);
+  RUN_TEST(test_a_whole_unit_never_reported_starts_from_its_defaults);
   RUN_TEST(test_consecutive_channel_commands_build_on_each_other);
   RUN_TEST(test_level_commands_leave_the_local_state_alone);
   RUN_TEST(test_scene_recall);

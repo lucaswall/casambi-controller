@@ -67,13 +67,27 @@ void test_ages_survive_the_millis_rollover() {
   TEST_ASSERT_TRUE(q.pop(0x00000100u, c));
 }
 
-void test_full_queue_drops_the_oldest() {
+void test_full_queue_drops_the_oldest_and_counts_it() {
   PendingCommands q;
   for (uint8_t i = 0; i < kPendingCommands + 3; i++) q.push(light(i, -1, true, 100));
   TEST_ASSERT_EQUAL_UINT8(kPendingCommands, q.count());
+  TEST_ASSERT_EQUAL_UINT32(3, q.dropped());
   Command c{};
   TEST_ASSERT_TRUE(q.pop(200, c));
   TEST_ASSERT_EQUAL_UINT8(3, c.id);
+}
+
+// Home Assistant sends an area or "all lights" call as one command per light, back to back.
+void test_a_whole_house_burst_fits() {
+  PendingCommands q;
+  for (uint8_t i = 0; i < 29; i++) q.push(light(i, -1, false, 100 + i));
+  Command c{};
+  for (uint8_t i = 0; i < 29; i++) {
+    TEST_ASSERT_TRUE(q.pop(200, c));
+    TEST_ASSERT_EQUAL_UINT8(i, c.id);
+  }
+  TEST_ASSERT_FALSE(q.pop(200, c));
+  TEST_ASSERT_EQUAL_UINT32(0, q.dropped());
 }
 
 int main() {
@@ -83,6 +97,7 @@ int main() {
   RUN_TEST(test_repeated_scenes_are_all_kept);
   RUN_TEST(test_stale_commands_are_dropped);
   RUN_TEST(test_ages_survive_the_millis_rollover);
-  RUN_TEST(test_full_queue_drops_the_oldest);
+  RUN_TEST(test_full_queue_drops_the_oldest_and_counts_it);
+  RUN_TEST(test_a_whole_house_burst_fits);
   return UNITY_END();
 }

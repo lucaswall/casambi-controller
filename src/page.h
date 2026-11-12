@@ -98,12 +98,12 @@ async function status(){
  try{
   const s=await (await fetch("/api/status",{cache:"no-store"})).json(),k=s.link;
   rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["gateway",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
-   ["gateway signal",dbm(k.gateway_rssi)],["link signal",dbm(k.link_rssi)],["session",k.ready?dur(k.session_s):"-"],["longest session",dur(k.longest_s)],
+   ["gateway signal",dbm(k.gateway_rssi)],["link signal",dbm(k.link_rssi)],["session",k.ready?dur(k.session_s):"-"],["last valid packet",k.ready?ago(k.valid_rx_age_s):"-"],["longest session",dur(k.longest_s)],
    ["drops",k.drops,k.drops?"warn":""],["last reconnect",k.last_reconnect_ms?(k.last_reconnect_ms/1000).toFixed(1)+" s":"-"],
    ["last disconnect",k.last_disconnect||"-"],["attempts / sessions",k.attempts+" / "+k.sessions],["failed attempts",k.failures,k.failures?"warn":""],
    ["last failure",k.last_failure||"-"],["interval",k.interval_ms?k.interval_ms+" ms":"-"],["supervision timeout",k.supervision_ms?k.supervision_ms+" ms":"-"],
    ["refused gateway requests",k.refused_param_requests],["mtu",k.mtu||"-"],["packets in / out",k.packets_in+" / "+k.packets_out],
-   ["bad packets",k.bad_packets,k.bad_packets?"warn":""],["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" expired)":"")]]);
+   ["bad packets",k.bad_packets,k.bad_packets?"warn":""],["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
   lights(s.lights);scenes(s.scenes);
   rows($("heard"),s.heard.length?s.heard.map(a=>[a.network?"network "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")",dbm(a.rssi)+" · "+dur(a.age_s)+" ago",a.network?"ok":""]):[["nothing yet","-"]]);
   const n=s.network;

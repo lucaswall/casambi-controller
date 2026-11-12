@@ -35,7 +35,12 @@ session does not get. Keep both strong.
 | ATT MTU | 247 | whole unit-state packets in one notification |
 
 Every drop is logged with its Bluetooth disconnect reason and how long the session lasted; the
-page shows the last one, the longest session and how long the last reconnect took.
+page shows the last one, the longest session and how long the last reconnect took. The board also
+ends a session itself when 8 packets in a row fail their MAC ("session desynchronised", counted as
+a drop) or when a write fails on a live link (not a drop), and logs that reason instead.
+
+A session that ends within 30 s of becoming ready counts as a failed attempt: the next one backs
+off, and every third failure scans first. After a longer session the board reconnects at once.
 
 ## Running beside another controller
 

@@ -190,8 +190,10 @@ void loop() {
   ha_mqtt::loop();
   check_cloud();
   led();
-  if (mesh::started() && mesh::heartbeat_age_ms() > kMeshStuckMs) {
-    logerror("boot", "the mesh task has not run for %us; restarting", (unsigned)(mesh::heartbeat_age_ms() / 1000));
+  const uint32_t stuck = mesh::heartbeat_age_ms();
+  // Signed: a beat newer than the clock read is a negative age, not a stuck task.
+  if (mesh::started() && static_cast<int32_t>(stuck) > static_cast<int32_t>(kMeshStuckMs)) {
+    logerror("boot", "the mesh task has not run for %us; restarting", (unsigned)(stuck / 1000));
     delay(500);
     ESP.restart();
   }

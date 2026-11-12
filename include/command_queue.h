@@ -1,8 +1,8 @@
 #pragma once
-// Commands that arrive while the mesh link is down. A switch flicked during a reconnect should
-// still take effect when the link comes back seconds later; one flicked minutes ago should not
-// turn a light on long after whoever asked has given up. So: held for a short while, the latest
-// command per light replacing earlier ones, oldest dropped first when full.
+// Commands waiting for the mesh link. A switch flicked during a reconnect should still take
+// effect when the link comes back seconds later; one flicked minutes ago should not turn a light
+// on long after whoever asked has given up. So: held for a short while, the latest command per
+// light replacing earlier ones, oldest dropped first when full.
 
 #include <cstdint>
 
@@ -19,7 +19,8 @@ struct Command {
   uint32_t at_ms;  // when it arrived
 };
 
-constexpr uint8_t kPendingCommands = 16;
+// Home Assistant sends an area or "all lights" call as one command per light, all at once.
+constexpr uint8_t kPendingCommands = 64;
 constexpr uint32_t kPendingMaxAgeMs = 15000;
 
 class PendingCommands {
@@ -34,7 +35,10 @@ class PendingCommands {
         }
       }
     }
-    if (count_ == kPendingCommands) remove(0);
+    if (count_ == kPendingCommands) {
+      remove(0);
+      dropped_++;
+    }
     slots_[count_++] = c;
   }
 
@@ -53,7 +57,7 @@ class PendingCommands {
   }
 
   uint8_t count() const { return count_; }
-  uint32_t dropped() const { return dropped_; }
+  uint32_t dropped() const { return dropped_; }  // expired or pushed out
 
  private:
   void remove(uint8_t i) {

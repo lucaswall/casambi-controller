@@ -21,12 +21,13 @@ struct Stats {
   Phase phase;
   uint32_t attempts;        // connection attempts
   uint32_t sessions;        // handshakes completed
-  uint32_t drops;           // ready sessions that ended without being asked to
+  uint32_t drops;           // ready sessions lost to the radio or to a desynchronised session
   uint32_t failures;        // attempts that never reached ready
   int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
   int32_t link_rssi;        // the live connection, 0 while down
   int32_t gateway_unit;     // the unit serving the session, from the handshake; -1 unknown
   uint32_t session_ms;      // how long the current session has been ready, 0 while down
+  uint32_t valid_rx_age_ms;  // since the last packet that passed its MAC, 0 while down
   uint32_t longest_session_ms;
   uint32_t last_reconnect_ms;  // from the last drop to ready again
   uint32_t interval_us;        // connection interval and supervision timeout in force
@@ -35,7 +36,7 @@ struct Stats {
   uint32_t packets_in, packets_out, bad_packets;
   uint32_t refused_param_requests;
   uint8_t pending;
-  uint32_t pending_dropped;
+  uint32_t pending_dropped;  // expired, or pushed out by newer ones
   char last_failure[72];
   char last_disconnect[72];
 };
@@ -54,7 +55,7 @@ constexpr uint8_t kMaxAdvertisers = 12;
 void begin(Network *network, const uint8_t address[6]);
 bool started();
 
-void submit(const Command &c);  // from any task; held while the link is down
+bool submit(const Command &c);  // from any task; held while the link is down. False: dropped
 void reconnect();               // drop the session and start over
 void pause();                   // stop using the radio for good: OTA is about to reboot
 

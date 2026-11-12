@@ -36,8 +36,10 @@ while the board, the mesh session and the unit itself are all up.
 
 - **On** without brightness restores the unit's last level (as the official app does);
   with brightness it sets that level; **off** is level 0, or the on/off control for a relay.
-- A command that arrives while the mesh session is down is held for 15 s, the latest per light,
-  and sent when the session is back.
+- Commands go out one at a time, the latest per light replacing one still waiting. Up to 64
+  wait, so an area or "all lights" call reaches every light.
+- A command that arrives while the mesh session is down is held for 15 s and sent when the
+  session is back.
 - A changed network (new units, renamed scenes) is picked up at the daily cloud check, or with
   "Fetch from cloud" on the page, and takes a reboot. Entities of units that left the network are
   not removed automatically: delete their retained discovery topics.
