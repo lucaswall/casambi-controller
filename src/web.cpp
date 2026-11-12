@@ -370,7 +370,8 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
     }
     link["surveying"] = s.surveying;
     link["active_survey"] = s.active_survey;
-    const mesh::ProbeResult pr = mesh::probe_result();
+    static mesh::ProbeResult pr;  // static and not const: the address is serialised after this returns
+    pr = mesh::probe_result();
     if (pr.id) {
       JsonObject o = link["probe"].to<JsonObject>();
       o["id"] = pr.id;
