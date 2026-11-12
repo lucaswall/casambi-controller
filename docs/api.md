@@ -167,10 +167,13 @@ a unit keeps advertising its own address while connected, but not the network's.
 `POST /api/probe?repeat=N` (1-50) dials N times in a row and counts the links: `link.probe`
 carries `tries`, `links` and `outcomes`, a letter a dial (`L` linked, `d` linked then dropped,
 `x` never established, `t` timed out). With `retries=0` it measures the chance one request links.
+`wifi_off=1` stops Wi-Fi for those dials and starts it again after: the board is unreachable
+meanwhile, and the result is in the log once it is back.
 
 `POST /api/radio` changes what the radio does until the next boot, for comparing those rates:
 `bt_sleep=0` keeps the Bluetooth controller awake between events, `coex_ble=1` asks Wi-Fi/Bluetooth
-coexistence to give BLE the larger share, and `sessions=0` ends the session and dials none, so
+coexistence to give BLE the larger share during a probe's dials (held on, it starved Wi-Fi off the
+network), and `sessions=0` ends the session and dials none, so
 probes run at once (set it back to 1 after). `link.radio` shows the settings and the controller's
 TX power levels.
 

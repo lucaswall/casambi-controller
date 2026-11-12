@@ -726,6 +726,16 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
       "description": "Dials in a row, each a connect, the hold and a hang-up: link.probe.tries, links and outcomes (one letter a dial: L linked, d linked then dropped, x never established 0x3e, t timed out, ? other). Use with retries=0 to measure the chance a single request links"
      },
      {
+      "name": "wifi_off",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "enum": [0, 1]
+      },
+      "description": "1: stop Wi-Fi for the dials and start it again after, taking coexistence out of the way. The board is unreachable meanwhile; read the result in the log once it is back"
+     },
+     {
       "name": "watch",
       "in": "query",
       "required": false,
@@ -804,7 +814,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
         1
        ]
       },
-      "description": "1: Wi-Fi/Bluetooth coexistence gives BLE the larger share of the radio (ESP_COEX_BLE_ST_MESH_CONFIG); 0 by default"
+      "description": "1: during a probe's dials, Wi-Fi/Bluetooth coexistence gives BLE the larger share of the radio (ESP_COEX_BLE_ST_MESH_CONFIG). Held on, it starved Wi-Fi off the network; 0 by default"
      },
      {
       "name": "sessions",

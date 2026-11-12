@@ -116,6 +116,7 @@ struct Probe {
   uint8_t retries;  // NimBLE's own redials after a 0x3e, 0-7
   uint16_t hold_ms;  // how long to keep the link before hanging up
   uint8_t repeat;    // dials in a row, 1-50: each a connect, a hold, a hang-up
+  bool wifi_off;     // Wi-Fi stopped for the dials and started again after: coexistence out of the way
   // Listen for the target's advertisements for 5 s, send the request with no redials, keep listening
   // until it links or fails, then 5 s more. A peer that received the request stops advertising that
   // address until about six intervals have passed; one that did not keeps advertising.

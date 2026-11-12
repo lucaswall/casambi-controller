@@ -17,6 +17,10 @@ int32_t rssi();
 const char *ip();  // "" while down
 bool clock_trusted();  // NTP has answered since boot
 bool ota_ready();
+// For tests only: the Wi-Fi radio stopped (esp_wifi_stop) and started again, reconnecting. From any
+// task; the board is unreachable in between. False: the IDF call failed.
+bool radio_off();
+bool radio_on();
 // Off only while Bluetooth is not running: ESP-IDF requires modem sleep once it shares the radio.
 void modem_sleep(bool on);      // the OTA listener is up
 

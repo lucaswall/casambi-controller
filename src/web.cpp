@@ -401,6 +401,7 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       a["hold_ms"] = pr.asked.hold_ms;
       a["repeat"] = pr.asked.repeat;
       a["watch"] = pr.asked.watch;
+      a["wifi_off"] = pr.asked.wifi_off;
       o["connected"] = pr.connected;
       o["held"] = pr.held;
       hex_or_null(o["error"], pr.done && pr.error != 0, pr.error);
@@ -1320,6 +1321,13 @@ void probe_link() {
       return;
     }
     p.repeat = static_cast<uint8_t>(v);
+  }
+  if (server.hasArg("wifi_off")) {
+    if (!arg_int("wifi_off", 0, 1, v)) {
+      reply_json(400, false, nullptr, "wifi_off 0 or 1, please");
+      return;
+    }
+    p.wifi_off = v == 1;
   }
   if (server.hasArg("watch")) {
     if (!arg_int("watch", 0, 1, v)) {

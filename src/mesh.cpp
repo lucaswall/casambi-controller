@@ -25,6 +25,7 @@
 #include "ecdh.h"
 #include "invocation.h"
 #include "log.h"
+#include "net.h"
 #include "restart.h"
 #include "timing.h"
 
@@ -1925,6 +1926,16 @@ void run_probe() {
   const uint8_t repeat = p.repeat ? p.repeat : 1;
   bool connected = false;
   uint32_t ms = 0;
+  const bool coex = g_radio.coex_ble;
+  if (coex) prefer_ble(true);
+  const bool wifi_off = p.wifi_off && net::radio_off();
+  if (wifi_off) {
+    const uint32_t at = millis();
+    while (!elapsed(millis(), at, 500)) {
+      beat();
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
   for (uint8_t i = 0; i < repeat && !g_pause; i++) {
     g_link_lost = false;
     g_disconnect_reason = 0;
@@ -1964,6 +1975,8 @@ void run_probe() {
       vTaskDelay(pdMS_TO_TICKS(20));
     }
   }
+  if (coex) prefer_ble(false);
+  if (wifi_off && !net::radio_on()) logerror("mesh", "Wi-Fi did not start again after a probe");
   r.connected = connected;
   r.ms = ms;
   g_client->setConnectRetries(kConnectRetries);
@@ -1973,9 +1986,9 @@ void run_probe() {
   }
   g_probe_waiting = false;
   if (repeat > 1) {
-    logline("mesh", "probe %u: %s interval %u-%u, timeout %u, %u redials: %u of %u dials linked [%s]; last error 0x%x",
-            (unsigned)id, address, p.interval_min, p.interval_max, p.timeout, p.retries, r.links, r.tries, r.outcomes,
-            r.error);
+    logline("mesh", "probe %u: %s interval %u-%u, timeout %u, %u redials%s: %u of %u dials linked [%s]; last error 0x%x",
+            (unsigned)id, address, p.interval_min, p.interval_max, p.timeout, p.retries,
+            wifi_off ? ", Wi-Fi off" : p.wifi_off ? ", Wi-Fi would not stop" : "", r.links, r.tries, r.outcomes, r.error);
   } else if (!connected) {
     logline("mesh", "probe %u: %s type %u, interval %u-%u, timeout %u, scan %u/%u, %u redials: no link (0x%x) after %ums: %s",
             (unsigned)id, address, p.type, p.interval_min, p.interval_max, p.timeout, p.scan_interval, p.scan_window,
@@ -2175,6 +2188,14 @@ Probe probe_defaults() {
 
 Radio radio() { return g_radio; }
 
+void prefer_ble(bool on) {
+  if (on) {
+    esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
+  } else {
+    esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
+  }
+}
+
 int8_t level_dbm(esp_ble_power_type_t type) {
   const esp_power_level_t l = esp_ble_tx_power_get(type);
   return l >= ESP_PWR_LVL_N12 && l <= ESP_PWR_LVL_P9 ? static_cast<int8_t>(-12 + 3 * static_cast<int>(l)) : -128;
@@ -2194,22 +2215,16 @@ bool set_radio(const Radio &r, char *why, size_t cap) {
     }
     g_radio.bt_sleep = r.bt_sleep;
   }
-  if (r.coex_ble != g_radio.coex_ble) {
-    const esp_err_t e = r.coex_ble ? esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG)
-                                   : esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BLE, ESP_COEX_BLE_ST_MESH_CONFIG);
-    if (e != ESP_OK) {
-      snprintf(why, cap, "coexistence preference %s: %s", r.coex_ble ? "BLE" : "balanced", esp_err_to_name(e));
-      return false;
-    }
-    g_radio.coex_ble = r.coex_ble;
-  }
+  // Applied only while a probe dials (prefer_ble): held on, it starved Wi-Fi off the network and the
+  // board could not rejoin.
+  g_radio.coex_ble = r.coex_ble;
   if (r.sessions != g_radio.sessions) {
     g_sessions = r.sessions;
     if (!r.sessions) g_reconnect = true;  // ends the session up
     g_radio.sessions = r.sessions;
   }
   logline("mesh", "radio: Bluetooth modem sleep %s, coexistence %s, sessions %s", g_radio.bt_sleep ? "on" : "off",
-          g_radio.coex_ble ? "prefers BLE" : "balanced", g_radio.sessions ? "dialled" : "paused");
+          g_radio.coex_ble ? "prefers BLE during probe dials" : "balanced", g_radio.sessions ? "dialled" : "paused");
   return true;
 }
 

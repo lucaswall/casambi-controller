@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <ArduinoOTA.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 
 #include <ctime>
 
@@ -102,5 +103,9 @@ bool clock_trusted() { return time(nullptr) >= kEpochSane; }
 bool ota_ready() { return g_ota_ready; }
 
 void modem_sleep(bool on) { WiFi.setSleep(on); }
+
+bool radio_off() { return esp_wifi_stop() == ESP_OK; }
+
+bool radio_on() { return esp_wifi_start() == ESP_OK && esp_wifi_connect() == ESP_OK; }
 
 }  // namespace casambi::net
