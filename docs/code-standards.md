@@ -104,7 +104,8 @@ it is describing what must not change.
 - The mesh task owns the radio. Anything else reads the shared model under `mesh::ModelLock`
   and asks for changes through `mesh::submit`, never by touching the session.
 - Every blocking call the mesh task makes is bounded; the main loop restarts the board if the
-  task stops going round (`kMeshStuckMs`).
+  task stops going round (`kMeshStuckMs`), and the task restarts it if the loop stops
+  (`kLoopStuckMs`), so whatever the loop blocks on must also be bounded, well inside that.
 
 ## Workflow
 

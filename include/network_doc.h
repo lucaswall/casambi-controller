@@ -13,6 +13,8 @@
 
 #include <ArduinoJson.h>
 
+#include <strings.h>  // strcasecmp
+
 #include <cstdio>
 #include <cstring>
 
@@ -46,6 +48,11 @@ inline void network_filter(JsonDocument &f) {
   f["status"] = true;
 }
 
+// The nesting limit for parsing the cloud's answers. Branches the filter drops still count against
+// it, and the network answer's layout and switch branches are not known to stay under
+// ArduinoJson's default of 10.
+constexpr uint8_t kCloudNesting = 16;
+
 inline void fixture_filter(JsonDocument &f) {
   f.clear();
   f["id"] = true;
@@ -61,7 +68,18 @@ inline void fixture_filter(JsonDocument &f) {
 
 namespace doc_detail {
 
-inline void copy(char *out, size_t cap, const char *s) { snprintf(out, cap, "%s", s ? s : ""); }
+// Names are cut to fit, between characters: Home Assistant drops a discovery payload that is not
+// valid UTF-8.
+inline void copy(char *out, size_t cap, const char *s) {
+  snprintf(out, cap, "%s", s ? s : "");
+  const size_t n = strlen(out);
+  size_t i = n;
+  while (i && (static_cast<uint8_t>(out[i - 1]) & 0xC0) == 0x80) i--;
+  if (!i) return;
+  const uint8_t lead = static_cast<uint8_t>(out[i - 1]);
+  const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+  if (i - 1 + need > n) out[i - 1] = '\0';
+}
 
 inline int hex_nibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -80,9 +98,9 @@ inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
     if (t.controls == kMaxControls) return false;
     Control &ctl = t.control[t.controls++];
     const char *type = c["type"] | "";
-    ctl.type = strcmp(type, "dimmer") == 0  ? ControlType::Dimmer
-               : strcmp(type, "onoff") == 0 ? ControlType::OnOff
-                                            : ControlType::Other;
+    ctl.type = strcasecmp(type, "dimmer") == 0  ? ControlType::Dimmer
+               : strcasecmp(type, "onoff") == 0 ? ControlType::OnOff
+                                                : ControlType::Other;
     ctl.offset = c["offset"] | 0;
     ctl.length = c["length"] | 0;
     ctl.def = c["default"] | 0;
@@ -123,6 +141,8 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
       out.key_id = k["id"] | 0;
     }
   }
+  // casambi-bt takes an empty key store for an open network and skips authentication; that path
+  // has no library-generated vectors here, so such a network is refused.
   if (!best_key) return "no key in the key store";
   const size_t hex = strlen(best_key);
   if (hex == 0 || hex % 2 || hex / 2 > kMaxKey) return "key is not hex of a usable length";

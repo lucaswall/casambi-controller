@@ -62,6 +62,9 @@ constexpr uint32_t kSettleMaxMs = 1000;
 constexpr uint32_t kSettleQuietMs = 150;
 constexpr uint8_t kDesyncAfter = 8;  // packets in a row failing their MAC: the keys no longer match
 constexpr uint32_t kStackBytes = 12288;
+// The main loop restarts the board when this task stops, and this task does the same for the loop.
+// Longer than the slowest thing the loop does on purpose, a cloud fetch of a few bounded requests.
+constexpr uint32_t kLoopStuckMs = 180000;
 // Above the loop task's 1 so a busy web request cannot starve the session; it blocks on its
 // queues almost all the time. Core 1, away from the WiFi and Bluetooth host tasks on core 0.
 constexpr UBaseType_t kPriority = 2;
@@ -87,6 +90,7 @@ uint8_t g_address[6];
 std::mutex g_model;
 std::atomic<uint64_t> g_changed{0};
 std::atomic<uint32_t> g_heartbeat{0};
+std::atomic<uint32_t> g_loop_beat{0};
 std::atomic<bool> g_reconnect{false};
 std::atomic<bool> g_survey{false};
 std::atomic<bool> g_pause{false};
@@ -128,7 +132,17 @@ bool g_surveying = false;
 bool g_switch_logged = false;
 uint32_t g_switch_logged_at = 0;
 
-void beat() { g_heartbeat = millis(); }
+void beat() {
+  g_heartbeat = millis();
+  const uint32_t last = g_loop_beat;  // before millis(), as in heartbeat_age_ms()
+  const uint32_t stuck = millis() - last;
+  // Not while paused: an OTA upload holds the loop as long as it takes, and ends in a reboot.
+  if (!g_pause && static_cast<int32_t>(stuck) > static_cast<int32_t>(kLoopStuckMs)) {
+    logerror("mesh", "the main loop has not run for %us; restarting", (unsigned)(stuck / 1000));
+    delay(500);
+    ESP.restart();
+  }
+}
 
 void set_phase(Phase p) {
   std::lock_guard<std::mutex> hold(g_stats_lock);
@@ -863,6 +877,11 @@ uint32_t heartbeat_age_ms() {
 }
 
 uint64_t take_changed() { return g_changed.exchange(0); }
+
+void loop_beat() { g_loop_beat = millis(); }
+
+// ESP-IDF's FreeRTOS counts stack in bytes.
+uint32_t stack_free() { return g_task ? uxTaskGetStackHighWaterMark(g_task) : 0; }
 
 ModelLock::ModelLock() { g_model.lock(); }
 ModelLock::~ModelLock() { g_model.unlock(); }

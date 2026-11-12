@@ -20,6 +20,7 @@ const char *g_hostname = "";
 const char *g_ota_password = "";
 void (*g_on_ota_start)() = nullptr;
 bool g_ota_ready = false;
+bool g_ota_started = false;
 bool g_was_up = false;
 bool g_clock_logged = false;
 char g_ip[16] = "";
@@ -29,10 +30,18 @@ void arm_ota() {
   ArduinoOTA.setPassword(g_ota_password);
   ArduinoOTA.onStart([] {
     logline("ota", "start");
+    g_ota_started = true;
     if (g_on_ota_start) g_on_ota_start();
   });
   ArduinoOTA.onEnd([] { logline("ota", "done, rebooting"); });
-  ArduinoOTA.onError([](ota_error_t e) { logerror("ota", "error %u", static_cast<unsigned>(e)); });
+  // Once started, the mesh is paused for good, so a failed upload reboots (the new image is never
+  // activated). Not before: a wrong password from any host on the LAN must not reboot the board.
+  ArduinoOTA.onError([](ota_error_t e) {
+    logerror("ota", "error %u%s", static_cast<unsigned>(e), g_ota_started ? ", rebooting" : "");
+    if (!g_ota_started) return;
+    delay(200);
+    ESP.restart();
+  });
   ArduinoOTA.begin();  // also starts mDNS as <hostname>.local
   g_ota_ready = true;
   logline("ota", "ready at %s.local", g_hostname);
@@ -85,5 +94,7 @@ int32_t rssi() { return connected() ? WiFi.RSSI() : 0; }
 const char *ip() { return g_ip; }
 
 bool clock_trusted() { return time(nullptr) >= kEpochSane; }
+
+bool ota_ready() { return g_ota_ready; }
 
 }  // namespace casambi::net

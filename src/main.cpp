@@ -3,9 +3,10 @@
 // in flash; after that the board needs only its WiFi and the Bluetooth mesh.
 //
 // The mesh session runs in its own task (src/mesh.cpp). This loop runs WiFi and OTA, the web page,
-// MQTT, the daily cloud check, and a watchdog over that task.
+// MQTT, the daily cloud check, and a watchdog over that task, which watches this loop in turn.
 
 #include <Arduino.h>
+#include <esp_ota_ops.h>
 #include <esp_system.h>
 
 #include <cstring>
@@ -14,6 +15,7 @@
 #include "build_info.h"
 #include "casambi_protocol.h"
 #include "cloud.h"
+#include "cloud_schedule.h"
 #include "ecdh.h"
 #include "ha_mqtt.h"
 #include "log.h"
@@ -34,11 +36,11 @@ static constexpr char kHostname[] = "casambi-controller";
 static constexpr uint8_t kLed = 2;
 static constexpr uint32_t kSlowBlinkMs = 1000;
 static constexpr uint32_t kFastBlinkMs = 200;
-static constexpr uint32_t kCloudEveryMs = 24UL * 60 * 60 * 1000;
-static constexpr uint32_t kCloudRetryMs = 60000;
 // A mesh task that has not gone round its loop in this long is stuck in something that will not
 // return; every blocking call it makes is bounded well below this.
 static constexpr uint32_t kMeshStuckMs = 120000;
+// An OTA image is on probation this long: time for the first scan, connection and handshake.
+static constexpr uint32_t kProbationMs = 60000;
 
 // The model, shared with the mesh task. Static: ~11 KB, and it lives as long as the program.
 static Network network;
@@ -46,12 +48,12 @@ static bool network_loaded = false;
 static uint8_t address[6];
 static bool address_ok = false;
 
-static char cloud_text[112] = "not fetched yet";
-static uint32_t cloud_at = 0;
-static bool cloud_done = false;
+static char cloud_text[176] = "not fetched yet";
+static CloudSchedule schedule;
 static bool cloud_asked = false;
-static uint32_t cloud_last_try = 0;
-static bool cloud_tried = false;
+
+static bool p256_ok = false;
+static bool image_kept = false;
 
 static uint32_t last_toggle = 0;
 static bool led_on = false;
@@ -73,14 +75,12 @@ static const char *reset_reason() {
 }
 
 static const char *cloud_status() { return cloud_text; }
-static int64_t cloud_age_s() { return cloud_done ? (millis() - cloud_at) / 1000 : -1; }
+static int64_t cloud_age_s() { return schedule.done ? (millis() - schedule.ok_at) / 1000 : -1; }
 static void refresh_network() { cloud_asked = true; }
 
-static bool load_from_store() {
-  JsonDocument doc;
-  if (!store::load(doc)) return false;
+static bool use_network(const JsonDocument &doc) {
   if (const char *bad = load_network(doc.as<JsonVariantConst>(), network)) {
-    logerror("network", "stored network unusable: %s", bad);
+    logerror("network", "network unusable: %s", bad);
     return false;
   }
   logline("network", "\"%s\" revision %u: %u units, %u fixture types, %u scenes", network.name,
@@ -91,54 +91,85 @@ static bool load_from_store() {
   return true;
 }
 
+static bool load_stored() {
+  JsonDocument doc;
+  return store::load(doc) && use_network(doc);
+}
+
 static void start_mesh() {
   if (!address_ok || !network_loaded || mesh::started()) return;
   mesh::begin(&network, address);
 }
 
+static void cloud_failed(const char *why) {
+  schedule.failed(millis(), network_loaded);
+  snprintf(cloud_text, sizeof cloud_text, "failed: %s", why);
+  logerror("cloud", "%s", why);
+}
+
 // Blocks for a few seconds of HTTPS. A changed network is only ever picked up by a reboot: the
 // mesh task and MQTT hold pointers into the model, and a fresh start re-announces everything.
 static void check_cloud() {
-  const bool due = cloud_asked || !cloud_tried ||
-                   (!network_loaded && elapsed(millis(), cloud_last_try, kCloudRetryMs)) ||
-                   (cloud_done && elapsed(millis(), cloud_at, kCloudEveryMs)) ||
-                   (!cloud_done && elapsed(millis(), cloud_last_try, kCloudRetryMs));
-  if (!due || !net::connected() || !net::clock_trusted() || !address_ok) return;
+  // Before an OTA image is kept, the reboot a changed network takes would roll the image back.
+  if (network_loaded && !image_kept) return;
+  if (!net::connected() || !address_ok || !schedule.due(millis(), cloud_asked, network_loaded)) return;
   cloud_asked = false;
-  cloud_tried = true;
-  cloud_last_try = millis();
   logline("cloud", "checking the network (holding revision %u)", (unsigned)network.revision);
+  const uint32_t started = millis();
   JsonDocument doc;
-  char why[96] = "";
+  char why[160] = "";
   const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded ? network.revision : 0, doc,
                                        why, sizeof why);
+  // The fetch is the deepest the loop task's 8 KB stack goes, and TLS needs one large block.
+  logline("cloud", "took %u ms; largest free block %u B, loop stack never below %u B free",
+          (unsigned)(millis() - started), (unsigned)ESP.getMaxAllocHeap(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   if (r == cloud::Result::Failed) {
-    snprintf(cloud_text, sizeof cloud_text, "failed: %s", why);
-    logerror("cloud", "%s", why);
+    cloud_failed(why);
     return;
   }
-  cloud_done = true;
-  cloud_at = millis();
   if (r == cloud::Result::Unchanged) {
+    schedule.succeeded(millis());
     snprintf(cloud_text, sizeof cloud_text, "up to date at revision %u", (unsigned)network.revision);
     logline("cloud", "%s", cloud_text);
     return;
   }
-  if (!store::save(doc)) {
-    snprintf(cloud_text, sizeof cloud_text, "failed: the new network could not be stored");
-    return;
-  }
+  const bool stored = store::save(doc);
   if (network_loaded) {
+    if (!stored) {
+      cloud_failed("the new network could not be stored");
+      return;
+    }
     logline("cloud", "the network changed; rebooting to load it");
     delay(500);
     ESP.restart();
   }
-  network_loaded = load_from_store();
-  snprintf(cloud_text, sizeof cloud_text, network_loaded ? "fetched revision %u" : "fetched, but it did not load",
+  // From RAM, not from flash: a flash that would not take it need not keep the mesh from starting.
+  network_loaded = use_network(doc);
+  if (!network_loaded) {
+    cloud_failed("the fetched network did not load");
+    return;
+  }
+  schedule.succeeded(millis());
+  snprintf(cloud_text, sizeof cloud_text,
+           stored ? "fetched revision %u" : "fetched revision %u, but storing it failed: it is fetched again after a reboot",
            (unsigned)network.revision);
-  if (network_loaded) {
-    start_mesh();
-    ha_mqtt::announce_again();
+  start_mesh();
+  ha_mqtt::announce_again();
+}
+
+// The core accepts every OTA image before setup() unless told to wait. Waiting, the bootloader
+// goes back to the previous image if this one restarts before keep_image().
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Kept once it can take the next OTA, its handshake crypto works, and it has lasted.
+static void keep_image() {
+  if (image_kept || !p256_ok || !net::ota_ready() || millis() < kProbationMs) return;
+  image_kept = true;
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+      state == ESP_OTA_IMG_PENDING_VERIFY) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    logline("ota", "the new image is kept; no rollback from here");
   }
 }
 
@@ -162,7 +193,8 @@ void setup() {
   logline("boot", "build %s, host %s", build_stamp(), kHostname);
   logline("boot", "%s rev %d, flash %u, heap %u, reset reason: %s", ESP.getChipModel(), ESP.getChipRevision(),
           (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(), reset_reason());
-  if (ecdh::self_test()) {
+  p256_ok = ecdh::self_test();
+  if (p256_ok) {
     logline("boot", "P-256 self-test passed");
   } else {
     logerror("boot", "P-256 self-test FAILED: the handshake cannot work on this build");
@@ -171,7 +203,7 @@ void setup() {
   address_ok = parse_address(CASAMBI_ADDRESS, address);
   if (!address_ok) logerror("boot", "CASAMBI_ADDRESS in secrets.h is not a Bluetooth address");
   store::begin();
-  network_loaded = load_from_store();
+  network_loaded = load_stored();
   if (!network_loaded) logline("boot", "no stored network: fetching it from the cloud once WiFi is up");
   if (network_loaded) {
     snprintf(cloud_text, sizeof cloud_text, "using the stored revision %u; cloud not checked yet",
@@ -185,10 +217,12 @@ void setup() {
 }
 
 void loop() {
+  mesh::loop_beat();
   net::loop();  // before web: OTA starts mDNS, which the web server then advertises on
   web::loop();
   ha_mqtt::loop();
   check_cloud();
+  keep_image();
   led();
   const uint32_t stuck = mesh::heartbeat_age_ms();
   // Signed: a beat newer than the clock read is a negative age, not a stuck task.

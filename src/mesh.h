@@ -74,6 +74,8 @@ Stats stats();
 uint8_t advertisers(Advertiser *out, uint8_t cap);
 bool ready();
 uint32_t heartbeat_age_ms();  // since the task last went round its loop
+uint32_t stack_free();        // the task's least free stack so far, in bytes; 0 before begin
+void loop_beat();             // from the main loop, every pass: the task restarts the board if it stops
 
 // Bit i set: units[i] has a state not yet taken. Clears what it returns.
 uint64_t take_changed();

@@ -177,6 +177,9 @@ void send_status() {
   dev["reset"] = g_hooks.reset_reason();
   dev["heap"] = ESP.getFreeHeap();
   dev["heap_min"] = ESP.getMinFreeHeap();
+  dev["heap_max_block"] = ESP.getMaxAllocHeap();  // a TLS session needs one large block
+  dev["stack_loop_free"] = uxTaskGetStackHighWaterMark(nullptr);  // this handler runs on the loop task
+  dev["stack_mesh_free"] = mesh::stack_free();
   dev["errors"] = errors_logged();
   dev["wifi"] = net::connected();
   dev["ip"] = net::ip();

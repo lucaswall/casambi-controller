@@ -50,6 +50,17 @@ a drop) or when a write fails on a live link (not a drop), and logs that reason 
 A session that ends within 30 s of becoming ready counts as a failed attempt: the next one backs
 off, and every third failure scans first. After a longer session the board reconnects at once.
 
+## Updates and recovery
+
+Once the board is mounted, `make ota` is the only way to update it, so a bad image must not need
+a ladder. An image flashed over WiFi is on probation until it has run a minute with WiFi up, the
+OTA listener armed and the P-256 self-test passed; if it restarts before that, the bootloader goes
+back to the previous image. An upload that fails part-way reboots the board on the image it had.
+A changed network also means a reboot, so with a network stored the board leaves the cloud alone
+until the image is kept. Once the mesh task runs, it and the main loop watch each other: either
+one stalling (the mesh task for 2 minutes, the loop for 3) restarts the board, printing why on the
+serial console first.
+
 ## Running beside another controller
 
 A Casambi network accepts several clients (the app, a cloud gateway), but whether one unit accepts

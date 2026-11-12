@@ -19,7 +19,8 @@ static const char *kCloud = R"({
   "status": "FETCHED", "revision": 160, "role": 3,
   "network": {
     "id": "abcdefghijklmnopqrstuvwxyz012345", "name": "Test", "revision": 160, "protocolVersion": 11,
-    "uuid": "000000000000", "grade": 1, "photos": [{"big": "blob"}], "grid": {"cells": []},
+    "uuid": "000000000000", "grade": 1, "photos": [{"big": "blob"}],
+    "grid": {"cells": [{"cells": [{"cells": [{"cells": [{"layers": [[1]]}]}]}]}]},
     "keyStore": {"revision": 4, "nextKeyID": 4, "keys": [
       {"id": 3, "type": 0, "role": 1, "name": "visitor", "key": "00112233445566778899aabbccddeeff"},
       {"id": 2, "type": 0, "role": 3, "name": "manager", "key": "303132333435363738393a3b3c3d3e3f"},
@@ -48,7 +49,8 @@ static const char *kTwo = R"({"id": 4031, "model": "CBU-PWM4 2xDIM", "stateLengt
 static void stored(JsonDocument &doc, bool with_fixtures = true) {
   JsonDocument filter;
   network_filter(filter);
-  TEST_ASSERT_FALSE(deserializeJson(doc, kCloud, DeserializationOption::Filter(filter)));
+  TEST_ASSERT_FALSE(deserializeJson(doc, kCloud, DeserializationOption::Filter(filter),
+                                    DeserializationOption::NestingLimit(kCloudNesting)));
   if (!with_fixtures) return;
   JsonDocument ff;
   fixture_filter(ff);
@@ -166,6 +168,40 @@ void test_the_stored_form_round_trips() {
   TEST_ASSERT_LESS_THAN(1500, text.size());
 }
 
+void test_a_deep_branch_the_filter_drops_still_counts() {
+  JsonDocument filter, doc;
+  network_filter(filter);
+  TEST_ASSERT_EQUAL(DeserializationError::TooDeep,
+                    deserializeJson(doc, kCloud, DeserializationOption::Filter(filter)).code());
+  stored(doc, false);
+}
+
+void test_long_names_are_cut_between_characters() {
+  JsonDocument doc;
+  stored(doc);
+  const std::string a45(45, 'a'), a46(46, 'a'), a47(47, 'a');
+  doc["network"]["units"][0]["name"] = a47 + "\xC3\xB3n";               // a 2-byte character across the cut
+  doc["network"]["units"][1]["name"] = a47 + "\xE2\x82\xAC";           // 3 bytes
+  doc["network"]["scenes"][0]["name"] = a45 + "\xF0\x9F\x98\x80" "b";  // 4 bytes
+  doc["network"]["scenes"][1]["name"] = a46 + "\xC3\xB3";               // fits exactly
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_STRING(a47.c_str(), net.units[0].name);
+  TEST_ASSERT_EQUAL_STRING(a47.c_str(), net.units[1].name);
+  TEST_ASSERT_EQUAL_STRING(a45.c_str(), net.scenes[0].name);
+  TEST_ASSERT_EQUAL_STRING((a46 + "\xC3\xB3").c_str(), net.scenes[1].name);
+}
+
+// casambi-bt upper-cases the type before matching it.
+void test_control_types_match_in_any_case() {
+  JsonDocument doc;
+  stored(doc);
+  doc["fixtures"][0]["controls"][1]["type"] = "Dimmer";
+  doc["fixtures"][1]["controls"][0]["type"] = "ONOFF";
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL(ControlType::Dimmer, net.types[0].control[1].type);
+  TEST_ASSERT_EQUAL(ControlType::OnOff, net.types[1].control[0].type);
+}
+
 void test_fixture_usable_checks_one_definition() {
   JsonDocument f;
   TEST_ASSERT_FALSE(deserializeJson(f, kTwo));
@@ -186,5 +222,8 @@ int main() {
   RUN_TEST(test_refusals);
   RUN_TEST(test_the_stored_form_round_trips);
   RUN_TEST(test_fixture_usable_checks_one_definition);
+  RUN_TEST(test_a_deep_branch_the_filter_drops_still_counts);
+  RUN_TEST(test_long_names_are_cut_between_characters);
+  RUN_TEST(test_control_types_match_in_any_case);
   return UNITY_END();
 }

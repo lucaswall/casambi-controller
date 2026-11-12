@@ -27,7 +27,17 @@ Casambi cloud. The board asks for it once and keeps it (see `include/network_doc
 | `PUT /network/<id>/` `{formatVersion: 1, deviceName, revision}` + `X-Casambi-Session` | the network, or `UPTODATE` when `revision` is current |
 | `GET /fixture/<type id>` | a fixture type's controls (no session needed) |
 
+The board asks once WiFi is up (a minute after boot when it already holds a network, see
+`docs/hardware.md`) and then daily. A failed check is retried after a minute, the wait doubling
+up to 6 hours (10 minutes while no network is stored); "Fetch from cloud" on the page asks at once.
+A full answer at the revision already held counts as up to date, where casambi-bt goes by the
+`UPTODATE` status alone: loading it means a reboot, and the same answer after it would be a loop.
+A fixture type the cloud answers 404 for, or one beyond what the model holds, leaves its units
+without a light; any other fixture failure fails the whole fetch, so the gap is never stored.
+
 The session authenticates with the key of the highest role in the key store (the first of equals).
+A network with an empty key store is refused: casambi-bt takes it for an open network and skips
+authentication, a path with no library-generated vectors here.
 
 ## The session
 

@@ -114,7 +114,7 @@ async function status(){
   rows($("network"),[["name",n.name||"-"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
   const d=s.device;
   rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)],["reset",d.reset,/PANIC|WATCHDOG|BROWNOUT/.test(d.reset)?"bad":""],
-   ["heap",d.heap+" B (min "+d.heap_min+")"],["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
+   ["heap",d.heap+" B (min "+d.heap_min+", largest block "+d.heap_max_block+")"],["stack free","loop "+d.stack_loop_free+" B · mesh "+d.stack_mesh_free+" B"],["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
    ["mqtt",d.mqtt,d.mqtt==="connected"?"ok":"warn"],["last publish",ago(d.mqtt_publish_age_s)],["mqtt reconnects",d.mqtt_reconnects],["errors logged",d.errors,d.errors?"warn":""]]);
   $("stale").textContent="updated "+new Date().toLocaleTimeString();$("stale").className="";
  }catch(e){$("stale").textContent="unreachable";$("stale").className="warn"}
