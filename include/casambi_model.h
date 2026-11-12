@@ -34,7 +34,7 @@ struct Control {
 };
 
 struct FixtureType {
-  uint16_t id;
+  uint32_t id;
   char model[kModelLen];
   uint8_t state_len;
   uint8_t controls;
@@ -46,7 +46,7 @@ struct Unit {
   char uuid[kUuidLen];
   char name[kNameLen];
   char firmware[kFirmwareLen];
-  uint16_t type_id;
+  uint32_t type_id;  // past 16 bits: an EnOcean switch is 200005
   int8_t type;  // index into Network::types, -1 when the cloud had no definition for it
   uint8_t raw[kMaxState];
   bool reported;  // a state has arrived from the mesh, or been sent to it, since boot
@@ -149,15 +149,18 @@ inline bool is_light(const Network &n, uint8_t id, int channel) {
   return t && light_kind(*t) != LightKind::None && channel < count_controls(*t, ControlType::Dimmer);
 }
 
-// Brightness on Home Assistant's 0..255 scale from a control of any width, and back.
+// Brightness on Home Assistant's 0..255 scale from a control of any width, and back, to the
+// nearest step: the rankjie fork's rounding. casambi-bt shifts, which only 8 bits get right.
 inline uint8_t to_brightness(uint32_t value, uint8_t length) {
-  if (length >= 8) return static_cast<uint8_t>(value >> (length - 8));
-  return static_cast<uint8_t>(value << (8 - length));
+  if (length == 0 || length > 32) return 0;
+  const uint64_t max = (uint64_t{1} << length) - 1;
+  return static_cast<uint8_t>(((value & max) * 255 + max / 2) / max);
 }
 
 inline uint32_t from_brightness(uint8_t brightness, uint8_t length) {
-  if (length >= 8) return static_cast<uint32_t>(brightness) << (length - 8);
-  return static_cast<uint32_t>(brightness >> (8 - length));
+  if (length == 0 || length > 32) return 0;
+  const uint64_t max = (uint64_t{1} << length) - 1;
+  return static_cast<uint32_t>((brightness * max + 127) / 255);
 }
 
 inline void default_state(const FixtureType &t, uint8_t out[kMaxState]) {

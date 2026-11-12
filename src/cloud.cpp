@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 
 #include "body_reader.h"
 #include "log.h"
@@ -229,35 +230,40 @@ Result fetch(const char *address, const char *password, uint32_t revision, const
   if (revision != 0 && (doc["network"]["revision"] | 0u) == revision) return Result::Unchanged;
   doc.remove("status");
 
-  uint16_t types[kMaxTypes];
+  uint32_t types[kMaxTypes];
   const uint8_t ntypes = missing_fixtures(doc.as<JsonVariantConst>(), types, kMaxTypes);
   JsonDocument fixtureFilter;
   fixture_filter(fixtureFilter);
   for (uint8_t i = 0; i < ntypes; i++) {
+    const unsigned long type = types[i];
     JsonDocument fixture;
-    snprintf(url, sizeof url, "%s/fixture/%u", kApi, types[i]);
+    snprintf(url, sizeof url, "%s/fixture/%lu", kApi, type);
     code = request(tls, started, "GET", url, nullptr, nullptr, &fixtureFilter, fixture);
     // A type the cloud does not have is final: its units are listed without a light. Anything else
     // fails the fetch, or the gap would be stored and every later check would answer UPTODATE.
     if (code == HTTP_CODE_NOT_FOUND) {
-      logerror("cloud", "fixture %u: the cloud has no such type; its units get no light", types[i]);
+      logerror("cloud", "fixture %lu: the cloud has no such type; its units get no light", type);
       continue;
     }
     if (code != HTTP_CODE_OK) {
       char what[48];
-      snprintf(what, sizeof what, "fixture %u could not be fetched", types[i]);
+      snprintf(what, sizeof what, "fixture %lu could not be fetched", type);
       say(tls, why, why_len, what, code);
       return Result::Failed;
     }
     if (!fixture_usable(fixture.as<JsonObjectConst>())) {
-      logerror("cloud", "fixture %u is beyond what this firmware models; its units get no light", types[i]);
+      logerror("cloud", "fixture %lu is beyond what this firmware models; its units get no light", type);
       continue;
     }
     doc["fixtures"].add(fixture);
   }
 
-  // ~11 KB: on the heap, not the loop task's 8 KB stack.
-  std::unique_ptr<Network> check(new Network);
+  // ~11 KB: on the heap, not the loop task's 8 KB stack, and without throwing on a fragmented one.
+  std::unique_ptr<Network> check(new (std::nothrow) Network);
+  if (!check) {
+    snprintf(why, why_len, "no memory to check the network");
+    return Result::Failed;
+  }
   if (const char *bad = load_network(doc.as<JsonVariantConst>(), *check)) {
     snprintf(why, why_len, "the downloaded network is unusable: %s", bad);
     return Result::Failed;

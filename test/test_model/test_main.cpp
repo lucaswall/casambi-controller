@@ -99,12 +99,34 @@ void test_default_state_from_the_fixture() {
   TEST_ASSERT_EQUAL_UINT32(0, get_bits(out, 2, 0, 2));
 }
 
-void test_brightness_scaling() {
-  TEST_ASSERT_EQUAL_UINT8(200, to_brightness(200, 8));
-  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(1023, 10));
-  TEST_ASSERT_EQUAL_UINT8(0xF0, to_brightness(15, 4));
+// The rankjie fork's rule: round to the nearest step of the other scale.
+static uint64_t nearest(uint64_t v, uint64_t from_max, uint64_t to_max) { return (v * to_max + from_max / 2) / from_max; }
+
+void test_brightness_scales_to_the_nearest_step() {
+  for (uint8_t length = 1; length <= 16; length++) {
+    const uint64_t max = (uint64_t{1} << length) - 1;
+    for (uint64_t v = 0; v <= max; v++) {
+      TEST_ASSERT_EQUAL_UINT8(nearest(v, max, 255), to_brightness(static_cast<uint32_t>(v), length));
+    }
+    for (uint32_t b = 0; b < 256; b++) {
+      TEST_ASSERT_EQUAL_UINT32(nearest(b, 255, max), from_brightness(static_cast<uint8_t>(b), length));
+    }
+  }
+  for (uint32_t v = 0; v < 256; v++) {
+    TEST_ASSERT_EQUAL_UINT8(v, to_brightness(v, 8));
+    TEST_ASSERT_EQUAL_UINT32(v, from_brightness(static_cast<uint8_t>(v), 8));
+  }
+  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(65535, 16));
+  TEST_ASSERT_EQUAL_UINT8(0, to_brightness(0, 16));
+  TEST_ASSERT_EQUAL_UINT32(65535, from_brightness(255, 16));
+  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(15, 4));
+  TEST_ASSERT_EQUAL_UINT8(136, to_brightness(8, 4));
   TEST_ASSERT_EQUAL_UINT32(15, from_brightness(255, 4));
-  TEST_ASSERT_EQUAL_UINT32(1020, from_brightness(255, 10));
+  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(1, 1));
+  TEST_ASSERT_EQUAL_UINT32(1, from_brightness(128, 1));
+  TEST_ASSERT_EQUAL_UINT32(0, from_brightness(127, 1));
+  TEST_ASSERT_EQUAL_UINT8(255, to_brightness(0xFFFFFFFF, 32));
+  TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFF, from_brightness(255, 32));
 }
 
 void test_is_on_needs_the_flag_and_a_level() {
@@ -265,7 +287,7 @@ int main() {
   RUN_TEST(test_bits_never_write_past_the_state);
   RUN_TEST(test_light_kinds);
   RUN_TEST(test_default_state_from_the_fixture);
-  RUN_TEST(test_brightness_scaling);
+  RUN_TEST(test_brightness_scales_to_the_nearest_step);
   RUN_TEST(test_is_on_needs_the_flag_and_a_level);
   RUN_TEST(test_brightness_preserves_read_only_bits);
   RUN_TEST(test_on_without_brightness_restores_the_last_level);

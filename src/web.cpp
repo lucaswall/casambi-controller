@@ -109,6 +109,14 @@ void send_status() {
   link["ready"] = s.phase == mesh::Phase::Ready;
   link["gateway_unit"] = s.gateway_unit;
   link["gateway_name"] = unit_name(s.gateway_unit);
+  if (s.auth_bytes >= 0) {
+    JsonObject auth = link["auth"].to<JsonObject>();
+    number_or_null(auth["code"], s.auth_code >= 0, s.auth_code);
+    auth["bytes"] = s.auth_bytes;
+    number_or_null(auth["role"], s.auth_role >= 0, s.auth_role);
+  } else {
+    link["auth"] = nullptr;
+  }
   number_or_null(link["gateway_rssi"], s.gateway_rssi != 0, s.gateway_rssi);
   number_or_null(link["link_rssi"], s.link_rssi != 0, s.link_rssi);
   link["session_s"] = s.session_ms / 1000;

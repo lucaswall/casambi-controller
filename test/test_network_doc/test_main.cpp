@@ -45,6 +45,21 @@ static const char *kTwo = R"({"id": 4031, "model": "CBU-PWM4 2xDIM", "stateLengt
   "controls": [{"type": "dimmer", "offset": 0, "length": 8, "default": 255, "readonly": false},
                {"type": "dimmer", "offset": 8, "length": 8, "default": 255, "readonly": false}]})";
 
+// Fixture 200005 cut to 16 bits is 3397, a dimmer.
+static const char *kDimmer3397 = R"({"id": 3397, "model": "a dimmer", "stateLength": 1,
+  "controls": [{"type": "dimmer", "offset": 0, "length": 8, "default": 255, "readonly": false}]})";
+
+static const char *kEnOcean = R"({"id": 200005, "model": "EnOcean PTM215B/PTM216B", "stateLength": 3,
+  "controls": [{"type": "pushButtonState", "offset": 0, "length": 8, "default": 0, "readonly": true},
+               {"type": "revision", "offset": 8, "length": 16, "default": 0, "readonly": true}]})";
+
+static void add_fixture(JsonDocument &doc, const char *fixture) {
+  JsonDocument ff, one;
+  fixture_filter(ff);
+  TEST_ASSERT_FALSE(deserializeJson(one, fixture, DeserializationOption::Filter(ff)));
+  doc["fixtures"].add(one);
+}
+
 // What src/cloud.cpp stores: the filtered network answer with the fixtures added beside it.
 static void stored(JsonDocument &doc, bool with_fixtures = true) {
   JsonDocument filter;
@@ -52,13 +67,7 @@ static void stored(JsonDocument &doc, bool with_fixtures = true) {
   TEST_ASSERT_FALSE(deserializeJson(doc, kCloud, DeserializationOption::Filter(filter),
                                     DeserializationOption::NestingLimit(kCloudNesting)));
   if (!with_fixtures) return;
-  JsonDocument ff;
-  fixture_filter(ff);
-  for (const char *f : {kTed, kTwo}) {
-    JsonDocument one;
-    TEST_ASSERT_FALSE(deserializeJson(one, f, DeserializationOption::Filter(ff)));
-    doc["fixtures"].add(one);
-  }
+  for (const char *f : {kTed, kTwo}) add_fixture(doc, f);
 }
 
 static Network net;
@@ -113,7 +122,7 @@ void test_fixture_controls() {
   stored(doc);
   TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
   const FixtureType &t = net.types[0];
-  TEST_ASSERT_EQUAL_UINT16(526, t.id);
+  TEST_ASSERT_EQUAL_UINT32(526, t.id);
   TEST_ASSERT_EQUAL_UINT8(2, t.state_len);
   TEST_ASSERT_EQUAL(ControlType::Other, t.control[0].type);
   TEST_ASSERT_TRUE(t.control[0].readonly);
@@ -125,14 +134,42 @@ void test_fixture_controls() {
 void test_missing_fixture_types_are_listed_once() {
   JsonDocument doc;
   stored(doc, false);
-  uint16_t ids[8];
+  uint32_t ids[8];
   const uint8_t n = missing_fixtures(doc.as<JsonVariantConst>(), ids, 8);
   TEST_ASSERT_EQUAL_UINT8(3, n);
-  TEST_ASSERT_EQUAL_UINT16(526, ids[0]);
-  TEST_ASSERT_EQUAL_UINT16(4031, ids[1]);
-  TEST_ASSERT_EQUAL_UINT16(239, ids[2]);
+  TEST_ASSERT_EQUAL_UINT32(526, ids[0]);
+  TEST_ASSERT_EQUAL_UINT32(4031, ids[1]);
+  TEST_ASSERT_EQUAL_UINT32(239, ids[2]);
   stored(doc);
   TEST_ASSERT_EQUAL_UINT8(1, missing_fixtures(doc.as<JsonVariantConst>(), ids, 8));
+}
+
+// An EnOcean switch is type 200005 (casambi-bt#42); held in 16 bits it would be a dimmer.
+void test_fixture_ids_above_16_bits_stay_whole() {
+  JsonDocument doc;
+  stored(doc);
+  doc["network"]["units"][2]["type"] = 200005;
+  uint32_t ids[8];
+  TEST_ASSERT_EQUAL_UINT8(1, missing_fixtures(doc.as<JsonVariantConst>(), ids, 8));
+  TEST_ASSERT_EQUAL_UINT32(200005, ids[0]);
+
+  add_fixture(doc, kDimmer3397);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  const Unit &sw = net.units[net.unit_index(33)];
+  TEST_ASSERT_EQUAL_UINT32(200005, sw.type_id);
+  TEST_ASSERT_NULL(net.type_of(sw));
+  TEST_ASSERT_FALSE(is_light(net, 33, -1));
+
+  add_fixture(doc, kEnOcean);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT32(200005, net.type_of(net.units[net.unit_index(33)])->id);
+  TEST_ASSERT_EQUAL(LightKind::None, light_kind(*net.type_of(net.units[net.unit_index(33)])));
+  TEST_ASSERT_EQUAL_UINT8(0, missing_fixtures(doc.as<JsonVariantConst>(), ids, 8));
+
+  doc["network"]["units"][2]["type"] = "200005";  // a string is not an id
+  TEST_ASSERT_EQUAL_UINT8(0, missing_fixtures(doc.as<JsonVariantConst>(), ids, 8));
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT32(0, net.units[net.unit_index(33)].type_id);
 }
 
 void test_refusals() {
@@ -219,6 +256,7 @@ int main() {
   RUN_TEST(test_highest_role_key_first_of_equals);
   RUN_TEST(test_fixture_controls);
   RUN_TEST(test_missing_fixture_types_are_listed_once);
+  RUN_TEST(test_fixture_ids_above_16_bits_stay_whole);
   RUN_TEST(test_refusals);
   RUN_TEST(test_the_stored_form_round_trips);
   RUN_TEST(test_fixture_usable_checks_one_definition);

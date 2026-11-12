@@ -108,7 +108,7 @@ uint8_t g_key[16];
 uint32_t g_out_counter = 0;
 uint32_t g_in_counter = 0;
 bool g_logged_replay = false;
-uint16_t g_origin = 1;
+uint8_t g_origin = 1;
 PendingCommands g_pending;
 uint8_t g_failures_in_row = 0;
 uint8_t g_bad_in_row = 0;
@@ -298,6 +298,10 @@ void hang_up() {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
   g_chr = nullptr;
+  std::lock_guard<std::mutex> hold(g_stats_lock);
+  g_stats.auth_bytes = -1;
+  g_stats.auth_code = -1;
+  g_stats.auth_role = -1;
 }
 
 // stop() from this task can land while onResult runs on the host task, holding a device that
@@ -470,19 +474,34 @@ bool handshake() {
   uint8_t body[kRxMax];
   incoming_nonce(g_info.nonce, rx.data, nonce);
   const int n = rx.len < kHeaderLen + kMacLen ? -1 : decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body);
-  // The MAC is keyed on the session key alone, so it verifies whatever network key was sent.
-  // casambi-bt stops there. Other ports read the body: 05 accepted, 06 refused. Only the refusal
-  // is enforced until a capture of this network's answer confirms the rest.
+  // The MAC is keyed on the session key alone, so it verifies whatever network key was sent; the
+  // body says whether the key was taken. Only 06 fails: casambi-bt reads none of it.
   if (n < 0) return fail("the authentication answer did not verify");
-  if (n >= 1 && body[0] == 0x06) {
+  int16_t role = -1;
+  const AuthAnswer verdict = auth_answer(body, n, role);
+  {
+    std::lock_guard<std::mutex> hold(g_stats_lock);
+    g_stats.auth_bytes = static_cast<int16_t>(n);
+    g_stats.auth_code = n >= 1 ? body[0] : -1;
+    g_stats.auth_role = role;
+  }
+  if (verdict == AuthAnswer::Refused) {
     return fail("the network refused key %u: the stored network may be out of date; fetch it again", g_net->key_id);
   }
+  char code[3] = "--";
+  if (n >= 1) snprintf(code, sizeof code, "%02x", body[0]);
+  if (verdict == AuthAnswer::Unexpected) {
+    logerror("mesh", "unexpected authentication answer %s, %d bytes: continuing as casambi-bt does", code, n);
+  } else if (n != kAuthAnswerLen) {
+    logline("mesh", "authentication answer of %d bytes, %d expected", n, kAuthAnswerLen);
+  }
   g_out_counter = 2;
-  g_origin = 1;
   g_in_counter = le32(rx.data);
   g_logged_replay = false;
-  logline("mesh", "handshake with unit %u in %ums: version byte %02x, authentication answer %02x, %d bytes",
-          g_info.unit, (unsigned)(millis() - start), first.data()[1], n >= 1 ? body[0] : 0, n);
+  char byte1[32] = "";
+  if (role >= 0) snprintf(byte1, sizeof byte1, ", byte 1 = %d (role, inferred)", role);
+  logline("mesh", "handshake with unit %u in %ums: version byte %02x, authentication answer %s, %d bytes%s",
+          g_info.unit, (unsigned)(millis() - start), first.data()[1], code, n, byte1);
   return true;
 }
 
@@ -494,7 +513,8 @@ bool send(const Action &a) {
   const size_t len = encrypt_then_mac(g_key, nonce, packet, m, sealed, sizeof sealed);
   if (n == 0 || m == 0 || len == 0 || !write(sealed, len)) return false;
   g_out_counter++;
-  g_origin++;
+  // Not casambi-bt's per-session count: the app reads origin >> 8 as the sender (rankjie fork).
+  g_origin = next_origin(g_origin);
   std::lock_guard<std::mutex> hold(g_stats_lock);
   g_stats.packets_out++;
   return true;

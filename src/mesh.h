@@ -32,6 +32,9 @@ struct Stats {
   int32_t gateway_rssi;     // the network address's last advertisement, 0 before one is heard
   int32_t link_rssi;        // the live connection, 0 while down
   int32_t gateway_unit = -1;  // the unit serving the session, from the handshake; -1 unknown
+  int16_t auth_bytes = -1;    // the authentication answer's length, -1 until one is read
+  int16_t auth_code = -1;     // its first byte, -1 until one is read
+  int16_t auth_role = -1;     // its second byte after 05, read as the key's role; -1 unknown
   uint32_t session_ms;      // how long the current session has been ready, 0 while down
   uint32_t valid_rx_age_ms;  // since the last packet that passed its MAC, 0 while down
   uint32_t longest_session_ms;

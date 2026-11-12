@@ -1,8 +1,8 @@
 #pragma once
 // Casambi Evolution framing: what goes over the one GATT characteristic, in both directions.
 // Reverse engineered by casambi-bt (github.com/lkempf/casambi-bt); this is a port of its
-// Evolution client, pinned byte for byte by test/test_protocol. Classic networks (protocol < 10)
-// are not supported.
+// Evolution client, pinned byte for byte by test/test_protocol, with the differences listed in
+// docs/protocol.md. Classic networks (protocol < 10) are not supported.
 
 #include <cstddef>
 #include <cstdint>
@@ -98,10 +98,29 @@ inline void auth_packet(uint8_t key_id, const uint8_t digest[32], uint8_t out[kA
   memcpy(out + 6, digest, 32);
 }
 
+// The answer, decrypted: 05, a byte that has been 03 in every public answer (probably the key's
+// role), then 32 bytes. casambi-bt reads none of it; lian/esp32-casambi takes 06 as a refusal.
+constexpr int kAuthAnswerLen = 34;
+
+enum class AuthAnswer : uint8_t { Accepted, Refused, Unexpected };
+
+inline AuthAnswer auth_answer(const uint8_t *body, int n, int16_t &role) {
+  role = -1;
+  if (n < 1) return AuthAnswer::Unexpected;
+  if (body[0] == 0x05) {
+    if (n >= 2) role = body[1];
+    return AuthAnswer::Accepted;
+  }
+  return body[0] == 0x06 ? AuthAnswer::Refused : AuthAnswer::Unexpected;
+}
+
 constexpr size_t kOpHeaderLen = 9;
 constexpr size_t kMaxPayload = 63;
 // casambi-bt sends 5. The Android app reads the field as seconds the mesh keeps re-flooding the op.
 constexpr uint8_t kLifetime = 5;
+
+// 1..255, so the high byte stays 0, as casambi-bt's Classic context counts.
+inline uint8_t next_origin(uint8_t origin) { return origin >= 255 ? 1 : static_cast<uint8_t>(origin + 1); }
 
 // flags (lifetime << 11 | payload length), op, origin, target, age (10 ms ticks, 0 when sent),
 // payload; big-endian.

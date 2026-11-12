@@ -37,23 +37,31 @@ than justify.
 - Delete dead things in the same commit that makes them dead — unused files, headers
   nothing includes, `make` targets nothing runs, obsolete instructions in docs.
 
-## The protocol is ported, not invented
+## The protocol comes from public evidence, never from a guess
 
-The Casambi Evolution protocol is undocumented. Everything this firmware knows about it comes
-from the casambi-bt Python library (github.com/lkempf/casambi-bt), which reverse engineered it
-and drives real networks every day. So:
+Casambi publishes no protocol. The goal is the best controller the public evidence supports, not
+a copy of one library, so:
 
-- **Match it byte for byte.** Expected bytes in `test/test_crypto` and `test/test_protocol` were
-  produced by running that library's own code on the same inputs. A test that disagrees with the
-  library is wrong until a capture from a real network says otherwise.
-- **Where this firmware differs from the library, say so where it differs**, with the reason.
-  The deliberate differences today: a unit state that runs past the packet end is refused rather
-  than truncated; the first read's version byte is masked rather than matched; an authentication
-  answer of `06` fails the attempt; an incoming packet counter that does not rise is refused; a
-  network with an empty key store is refused; a full cloud answer at the revision already held
-  counts as up to date.
-- New behaviour (a packet type, a control type) starts as a test with bytes from the library or
-  from a capture, never from a guess.
+1. **casambi-bt 0.4.0b5 is the baseline** (github.com/lkempf/casambi-bt, Apache-2.0). It reverse
+   engineered the Evolution protocol and drives real networks every day.
+2. **A difference needs a named public source**: the official Android app as decompiled in the
+   rankjie fork (github.com/rankjie/casambi-bt, Apache-2.0), an implementation tested on
+   hardware, Casambi's own documentation, or a capture.
+3. **A difference in the bytes sent to the mesh, or in which address the board connects to,** is
+   either proven on hardware by a named source, or falls back to casambi-bt's behaviour by
+   itself, logged, with no reflash.
+4. **Code that differs says so where it differs**, in one line, with the source. Every
+   difference is also listed under "Differences from casambi-bt" in `docs/protocol.md`, with its
+   source and that source's licence.
+5. **Expected protocol bytes in tests come from running casambi-bt's or the rankjie fork's code,
+   or from a public capture.** Bytes from this site's own capture enter a tracked test only with
+   every identifying value rewritten (RFC 7042 addresses, invented unit ids, uuids and names), and
+   never as nonces, key material or ciphertext (RULE 0). Expected values of pure logic (formulas,
+   curves, choice rules) are computed inside the test from the cited rule, whose source is named
+   in the differences list.
+6. **Code is never copied** from a repository whose licence is not MIT-compatible, or that has
+   none: protocol facts are restated. Apache-2.0 sources are restated rather than copied, and
+   credited in the README.
 
 ## The web page is load-bearing
 

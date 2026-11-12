@@ -99,6 +99,37 @@ void test_auth_packet_layout() {
   assert_hex("0100000004020ad17c9e6f51cf39ad089fab14b11a58c6c1a87925b4aa559f3b7819942808c9", out, sizeof out);
 }
 
+// Every public decrypted answer is 05 03 and 32 bytes (casambi-bt-hass#33, #41, #53, #94, #146,
+// casambi-bt#9); lian/esp32-casambi reads 05 as accepted and 06 as refused.
+void test_auth_answers() {
+  uint8_t body[kAuthAnswerLen] = {0x05, 0x03};
+  int16_t role = 0;
+  TEST_ASSERT_EQUAL(AuthAnswer::Accepted, auth_answer(body, kAuthAnswerLen, role));
+  TEST_ASSERT_EQUAL_INT16(3, role);
+  TEST_ASSERT_EQUAL(AuthAnswer::Accepted, auth_answer(body, 1, role));
+  TEST_ASSERT_EQUAL_INT16(-1, role);
+  body[0] = 0x06;
+  TEST_ASSERT_EQUAL(AuthAnswer::Refused, auth_answer(body, kAuthAnswerLen, role));
+  body[0] = 0x07;
+  TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, kAuthAnswerLen, role));
+  TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, 0, role));
+}
+
+// The app reads origin >> 8 as the emitting unit, so the high byte stays 0.
+void test_origin_wraps_below_any_unit_id() {
+  uint8_t o = 1;
+  for (int i = 0; i < 300; i++) {
+    o = next_origin(o);
+    TEST_ASSERT_NOT_EQUAL(0, o);
+  }
+  TEST_ASSERT_EQUAL_UINT8(1, next_origin(255));
+  uint8_t out[16];
+  const uint8_t level[] = {0x80};
+  TEST_ASSERT_EQUAL_UINT(10, operation(255, OpCode::SetLevel, {TargetKind::Unit, 12}, level, 1, out, sizeof out));
+  TEST_ASSERT_EQUAL_HEX8(0x00, out[3]);
+  TEST_ASSERT_EQUAL_HEX8(0xff, out[4]);
+}
+
 void test_operations_match_the_library() {
   uint8_t out[32];
   const uint8_t level[] = {0x80}, on[] = {0xff, 0x05}, scene[] = {0xff}, off[] = {0x00};
@@ -228,6 +259,8 @@ int main() {
   RUN_TEST(test_device_pubkey_and_our_response);
   RUN_TEST(test_key_exchange_ack_and_refusal);
   RUN_TEST(test_auth_packet_layout);
+  RUN_TEST(test_auth_answers);
+  RUN_TEST(test_origin_wraps_below_any_unit_id);
   RUN_TEST(test_operations_match_the_library);
   RUN_TEST(test_set_state_opcode_and_limits);
   RUN_TEST(test_data_packet_framing);

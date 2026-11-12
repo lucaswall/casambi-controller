@@ -1,8 +1,10 @@
 # Casambi Evolution, as this firmware speaks it
 
 Casambi publishes no protocol. This is the casambi-bt library's reverse engineering
-(github.com/lkempf/casambi-bt, version 0.4.0b5), restated as implemented here. Every byte layout
-below is pinned by a test whose expected values came from running that library's code.
+(github.com/lkempf/casambi-bt, version 0.4.0b5), restated as implemented here, with the
+differences other public evidence supports listed at the end. Every byte layout below is pinned
+by a test whose expected values came from running that library's code or from the evidence that
+list names.
 
 ## The network
 
@@ -61,9 +63,11 @@ everything in both directions.
    anything longer of type 3 is a refusal.
 5. **Authenticate**: packet 1 is `01000000 04 <key id> SHA-256(network key ‖ nonce ‖ session key)`,
    sealed as below. The device answers with one sealed packet. Its MAC is keyed on the session
-   key alone, so it verifies whatever network key was sent, and casambi-bt checks nothing more.
-   Other ports read the body as `05` accepted, `06` refused; this board fails the attempt on
-   `06` and logs the answer's first byte and length, so a capture can confirm the rest.
+   key alone, so it verifies whatever network key was sent; the body says whether the key was
+   taken: `05 <byte 1> <32 bytes>`. `06` is a refusal and fails the attempt. Anything else is
+   logged and the session continues, as it would under casambi-bt, which reads none of it.
+   Byte 1 has been `03` in every public answer, for key ids `02`, `03` and `19`: probably the
+   key's role. The 32 bytes are never logged or shown.
 
 ## Sealing
 
@@ -85,7 +89,7 @@ Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
 - flags: `lifetime << 11 | payload length`, lifetime 5 as casambi-bt sends it (the Android app
   reads it as seconds the mesh keeps re-flooding the op)
 - age: 10 ms ticks, 0 when sent
-- origin: a counter from 1, per session
+- origin: 1..255, high byte 0, continuing across sessions (defensive; see the differences)
 - target: `id << 8 | kind` — unit 1, group 2, scene 4; `0` is every unit
 
 | What | Opcode | Payload |
@@ -116,3 +120,20 @@ A fixture type lists controls by bit offset and length, little-endian across the
 A CBU-TED's 2-byte state is a 2-bit read-only overheat field and then an 8-bit dimmer at bit 2,
 so dimmer 200 over overheat `10` is `22 03`. A command that changes one control rewrites only that
 control's bits and sends the whole state, so read-only and unknown fields survive it.
+
+## Differences from casambi-bt
+
+Where this board departs from casambi-bt 0.4.0b5, and on what evidence. The rules for adding one
+are in `docs/code-standards.md`.
+
+| Here | casambi-bt | Source (licence) |
+|---|---|---|
+| A unit state that runs past the packet end is refused | hands it on truncated | the record's own length field, as casambi-bt reads it; nothing sent changes |
+| The first read's version byte is accepted when its low five bits are 10 or more | must equal the network's protocol, or `2B` for 10 and 11 | the official app reads the same byte of a unit's advert as `& 31` (rankjie fork, Apache-2.0); casambi-bt#28 and #71 show firmware updates moving it |
+| Authentication answer `06` fails the attempt; any other is shown, and continues | reads nothing past the MAC | lian/esp32-casambi (MIT), on hardware; ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes |
+| An incoming packet counter that does not rise is refused | not checked | tomshinsky/casambi-lighting-homey (Apache-2.0), on hardware; the rankjie fork saw consecutive counters (Apache-2.0) |
+| A network with an empty key store is refused | takes it as open and skips authentication | no public vectors for the keyless path; nothing is sent |
+| A full cloud answer at the revision held counts as up to date | only an `UPTODATE` status does | the answer's own revision; the board loads a network by rebooting, and the same answer after it would loop |
+| Origin counts 1..255 with the high byte 0, across sessions | counts up from 1 in each session | the official app reads `origin >> 8` as the emitting unit (rankjie fork, Apache-2.0); casambi-bt's Classic context wraps at 255. Defensive: the values are the ones casambi-bt sends in a session's first 255 commands |
+| Fixture and unit type ids are 32-bit | Python integers | Casambi's fixture endpoint: an EnOcean PTM215B/216B is type 200005 (casambi-bt#42), a dimmer when cut to 16 bits. A bug fix: it matches casambi-bt |
+| A control not 8 bits wide scales to the nearest step: `(v × 255 + max / 2) / max`, and back `(b × max + 127) / 255`, where `max = 2^length − 1` | shifts by 8 − length, and raises on a control wider than 8 bits | the rankjie fork's `_unit.py` (Apache-2.0), restated; the identity at 8 bits |

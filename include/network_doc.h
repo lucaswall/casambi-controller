@@ -88,8 +88,9 @@ inline int hex_nibble(char c) {
   return -1;
 }
 
+// Ids go past 16 bits. `| uint32_t{0}`, not as<>(), which would parse a string.
 inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
-  t.id = j["id"] | 0;
+  t.id = j["id"] | uint32_t{0};
   copy(t.model, sizeof t.model, j["model"] | "");
   t.state_len = j["stateLength"] | 0;
   t.controls = 0;
@@ -172,7 +173,7 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
     } else {
       snprintf(unit.firmware, sizeof unit.firmware, "%ld", static_cast<long>(u["firmware"] | 0L));
     }
-    unit.type_id = u["type"] | 0;
+    unit.type_id = u["type"] | uint32_t{0};
     unit.type = -1;
     for (uint8_t t = 0; t < out.ntypes; t++) {
       if (out.types[t].id == unit.type_id) unit.type = static_cast<int8_t>(t);
@@ -192,12 +193,12 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
 }
 
 // The fixture type ids the units reference but the document does not define yet.
-inline uint8_t missing_fixtures(JsonVariantConst doc, uint16_t *out, uint8_t cap) {
+inline uint8_t missing_fixtures(JsonVariantConst doc, uint32_t *out, uint8_t cap) {
   uint8_t n = 0;
   for (JsonObjectConst u : doc["network"]["units"].as<JsonArrayConst>()) {
-    const uint16_t type = u["type"] | 0;
+    const uint32_t type = u["type"] | uint32_t{0};
     bool known = false;
-    for (JsonObjectConst f : doc["fixtures"].as<JsonArrayConst>()) known |= (f["id"] | 0) == type;
+    for (JsonObjectConst f : doc["fixtures"].as<JsonArrayConst>()) known |= (f["id"] | uint32_t{0}) == type;
     for (uint8_t i = 0; i < n; i++) known |= out[i] == type;
     if (!known && type != 0 && n < cap) out[n++] = type;
   }
