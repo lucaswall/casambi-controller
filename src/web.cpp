@@ -1168,7 +1168,7 @@ void probe_link() {
   if (server.hasArg("address")) {
     const String type = server.arg("type");
     if (!parse_address(server.arg("address"), p.addr) || (type.length() && type != "public" && type != "random")) {
-      reply_json(400, false, nullptr, "address aa:bb:cc:dd:ee:ff and type public or random, please");
+      reply_json(400, false, nullptr, "address as six hex bytes with colons, most significant first, and type public or random, please");
       return;
     }
     p.type = type == "random" ? 1 : 0;
