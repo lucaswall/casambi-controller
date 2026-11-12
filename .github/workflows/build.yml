@@ -2,11 +2,22 @@ name: build
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      # First, so a failing build or test cannot skip it.
+      - name: RULE 0 — no site-specific values in the tree
+        run: tools/check_secrets.sh
+      # The page's script is a string in the firmware and otherwise only ever runs on the board.
+      - name: Page script parses
+        run: |
+          awk '/<script>/{f=1;next} /<\/script>/{f=0} f' src/page.h > "$RUNNER_TEMP/page.js"
+          node --check "$RUNNER_TEMP/page.js"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -21,5 +32,3 @@ jobs:
       - run: pio run -e esp32
       # The protocol is the part that must be right before any hardware is involved.
       - run: pio test -e native
-      - name: RULE 0 — no site-specific values in tracked files
-        run: tools/check_secrets.sh

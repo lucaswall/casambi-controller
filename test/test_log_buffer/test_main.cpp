@@ -68,7 +68,8 @@ static void drops_the_oldest_when_full(void) {
     log.push(i, line);
   }
   TEST_ASSERT_EQUAL_UINT8(LOG_LINES, log.count());
-  TEST_ASSERT_NOT_NULL(strstr(rendered(log, 0), "line5"));
+  TEST_ASSERT_EQUAL_STRING("[00:00:05] line5", rendered(log, 0));
+  TEST_ASSERT_EQUAL_STRING("[00:01:08] line68", rendered(log, LOG_LINES - 1));
 }
 
 // Pin the exact truncated text: an unterminated store would still "fit".

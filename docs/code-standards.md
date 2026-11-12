@@ -49,7 +49,9 @@ and drives real networks every day. So:
 - **Where this firmware differs from the library, say so where it differs**, with the reason.
   The deliberate differences today: a unit state that runs past the packet end is refused rather
   than truncated; the first read's version byte is masked rather than matched; an authentication
-  answer of `06` fails the attempt; an incoming packet counter that does not rise is refused.
+  answer of `06` fails the attempt; an incoming packet counter that does not rise is refused; a
+  network with an empty key store is refused; a full cloud answer at the revision already held
+  counts as up to date.
 - New behaviour (a packet type, a control type) starts as a test with bytes from the library or
   from a capture, never from a guess.
 
@@ -114,8 +116,8 @@ it is describing what must not change.
   moving on. When a new file appears, decide immediately whether it is tracked or
   gitignored, and act.
 - **`.gitignore` is the real protection.** Every secret lives in an ignored path. `make check`
-  only catches what gitignore cannot: a real address or credential typed into a tracked file.
-  CI runs it on every push.
+  only catches what gitignore cannot: a real address or credential typed into a file git would
+  commit, tracked or not yet added. CI runs it first on every push.
 - No git tags. Use the commit log to find a working state.
 
 ## Serial

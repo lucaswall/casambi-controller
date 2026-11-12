@@ -162,10 +162,21 @@ void test_light_states() {
   d = parsed(out);
   TEST_ASSERT_EQUAL_STRING("ON", d["state"]);
   TEST_ASSERT_EQUAL(128, d["brightness"]);
+  ha::light_state(unit(3, "Strip", 0x80, 0x00), two_channel(), 1, out, sizeof out);
+  d = parsed(out);
+  TEST_ASSERT_EQUAL_STRING("OFF", d["state"]);
+  TEST_ASSERT_EQUAL(0, d["brightness"]);
   ha::light_state(unit(4, "Pump", 0x01, 0), relay(), -1, out, sizeof out);
   d = parsed(out);
+  TEST_ASSERT_EQUAL_STRING("ON", d["state"]);
   TEST_ASSERT_EQUAL_STRING("onoff", d["color_mode"]);
   TEST_ASSERT_FALSE(d["brightness"].is<int>());
+  ha::light_state(unit(4, "Pump", 0x00, 0), relay(), -1, out, sizeof out);
+  TEST_ASSERT_EQUAL_STRING("OFF", parsed(out)["state"]);
+  Unit gone = unit(12, "Ceiling", 0x22, 0x03);
+  gone.online = false;
+  ha::light_state(gone, ted(), -1, out, sizeof out);
+  TEST_ASSERT_FALSE(parsed(out)["online"]);
 }
 
 void test_light_commands() {

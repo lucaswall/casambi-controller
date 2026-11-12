@@ -68,6 +68,7 @@ void an_origin_authority_must_be_the_host() {
 void an_origin_without_a_scheme_is_compared_whole() {
   TEST_ASSERT_TRUE(originMatchesHost("casambi-controller.local", "casambi-controller.local"));
   TEST_ASSERT_FALSE(originMatchesHost("attacker.example", "casambi-controller.local"));
+  TEST_ASSERT_FALSE(originMatchesHost("null", "casambi-controller.local"));  // sandboxed frames send it
 }
 
 int main() {

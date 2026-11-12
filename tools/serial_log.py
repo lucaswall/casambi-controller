@@ -10,19 +10,21 @@ and always closes.
 
 The board's USB is a CH340 or CP210x bridge whose DTR and RTS lines drive the ESP32's
 reset and boot-mode pins through the usual two-transistor circuit. Opening the port must
-not reset a running board (see open_port). To see a boot banner, flash (`make run`) or
-press the board's reset button during a capture.
+not reset a running board (see open_port). To see the boot banner, pass --reset (`make run`
+does) or press the board's reset button during a capture.
 """
 
 import argparse
 import datetime
+import errno
 import glob
 import os
 import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT_GLOBS = ("/dev/ttyUSB*", "/dev/cu.usbserial*", "/dev/cu.wchusbserial*", "/dev/cu.SLAB_USBtoUART*")
+PORT_GLOBS = ("/dev/ttyUSB*", "/dev/ttyACM*",
+              "/dev/cu.usbserial*", "/dev/cu.wchusbserial*", "/dev/cu.SLAB_USBtoUART*")
 
 
 def import_serial():
@@ -77,6 +79,14 @@ def open_port(serial, port, baud):
     return ser
 
 
+def reset(ser):
+    """esptool's hard reset: RTS alone holds EN low. open_port left DTR clear, so GPIO0 is high
+    on release and the board boots the firmware, not the ROM bootloader."""
+    ser.rts = True
+    time.sleep(0.1)
+    ser.rts = False
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -84,6 +94,8 @@ def main():
     ap.add_argument("-b", "--baud", type=int, default=115200)
     ap.add_argument("-s", "--seconds", type=float, default=8.0)
     ap.add_argument("-t", "--timestamp", action="store_true")
+    ap.add_argument("-r", "--reset", action="store_true",
+                    help="reset the board once the port is open, to capture the boot banner")
     ap.add_argument("-o", "--out", nargs="?", const="", metavar="FILE",
                     help="also write to FILE, or a timestamped file under logs/")
     args = ap.parse_args()
@@ -105,7 +117,8 @@ def main():
     deadline = start + args.seconds
     pending = b""
     ser = None
-    waiting = False
+    opened = False
+    shown = None  # the last open status printed, so each is printed once
 
     def note(msg):
         stamp = f"[{time.time() - start:7.3f}] " if args.timestamp else ""
@@ -129,18 +142,27 @@ def main():
         while time.time() < deadline:
             if ser is None:
                 port = find_port(args.port)
-                try:
-                    ser = open_port(serial, port, baud) if port else None
-                except (serial.SerialException, OSError):
-                    ser = None
+                status = "waiting for the board to enumerate"
+                if port:
+                    try:
+                        ser = open_port(serial, port, baud)
+                    except (serial.SerialException, OSError) as e:
+                        status = f"{port}: {e}"
+                        # Not fatal at once: udev sets the group a moment after the node appears.
+                        if e.errno == errno.EACCES:
+                            status += (". fix: sudo usermod -aG dialout $USER and log in again, "
+                                       "or install PlatformIO's 99-platformio-udev.rules")
                 if ser is None:
-                    if not waiting:
-                        note("waiting for the board to enumerate")
-                        waiting = True
+                    if status != shown:
+                        note(status)
+                        shown = status
                     time.sleep(0.2)
                     continue
                 note(f"{port} @ {baud}")
-                waiting = False
+                shown = None
+                if args.reset and not opened:
+                    reset(ser)
+                opened = True
 
             try:
                 chunk = ser.read(4096)
@@ -158,6 +180,9 @@ def main():
             *lines, pending = pending.split(b"\n")
             for raw in lines:
                 emit(raw)
+        # A quiet board is not a failure; a port that never opened is.
+        if not opened:
+            sys.exit(f"error: no serial port opened in {args.seconds:g} s")
     finally:
         if pending:
             emit(pending)

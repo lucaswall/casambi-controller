@@ -29,6 +29,9 @@ The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signa
 matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh
 session does not get. Keep both strong.
 
+The units' half of the link is not the board's to set. If the Casambi app's network settings offer
+a radio TX power option, its highest setting is the one for a marginal link.
+
 ## The radio settings
 
 | Setting | Value | Why |
@@ -65,4 +68,11 @@ serial console first.
 
 A Casambi network accepts several clients (the app, a cloud gateway), but whether one unit accepts
 two Bluetooth connections at once is not known. Anything else holding a session with the same
-network may compete with this board for the unit serving the network address.
+network may compete with this board for the unit serving the network address: the app open on a
+phone, a device the app set up as the network's gateway, or the Home Assistant casambi_bt
+integration on another host.
+
+On a first test beside casambi_bt, watch the board's first sessions. If it cannot connect, or its
+sessions end within seconds of becoming ready, disable that integration's entry in Home Assistant
+and close the app on nearby phones for the test; turning the entry back on afterwards shows
+whether the two can share the network.

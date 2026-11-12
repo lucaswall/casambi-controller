@@ -30,7 +30,8 @@ once cannot be recalled. This rule outranks convenience.
 **Where site-specific values go instead:** `local/` (gitignored except its README) and
 `include/secrets.h` (gitignored; `include/secrets.h.example` carries placeholders). Test fixtures
 are synthetic: made-up keys, documentation-range addresses, invented names. `make check` catches
-the common shapes; it cannot recognise a network key, so read your own diff.
+the common shapes, plus each extended regex in the gitignored `local/secret_patterns` (one per
+line); it cannot tell a real key from a fixture, so read your own diff.
 
 ---
 
@@ -54,7 +55,8 @@ the command path end to end.
 ## Hardware
 
 A **Wemos ESP32** (ESP32-WROOM-32, 4 MB flash, no PSRAM) — any ESP32 DevKit works. PlatformIO
-board `esp32dev`. USB is a CH340 or CP210x bridge: `/dev/ttyUSB*` on Linux.
+board `esp32dev`. USB is a CH340 or CP210x bridge: `/dev/ttyUSB*` on Linux (a CH9102 is
+`/dev/ttyACM*`; the tools look for both).
 
 - `GPIO2` — the on-board LED, lit when high. Steady: mesh session up. Slow blink: WiFi up, no
   session. Fast blink: no WiFi. Some boards wire their LED elsewhere; then nothing lights.
@@ -70,8 +72,8 @@ board `esp32dev`. USB is a CH340 or CP210x bridge: `/dev/ttyUSB*` on Linux.
 | Unit tests (desktop) | `make test` |
 | Flash over USB | `make upload` |
 | Flash over WiFi | `make ota OTA_HOST=casambi-controller.local` |
-| Flash, then read the banner | `make run` |
-| Read serial (safe from a tool call) | `make log` |
+| Flash, reset, read the banner | `make run` |
+| Read serial (safe from a tool call) | `make log` (`RESET=1` resets the board first) |
 | RULE 0 scan | `make check` |
 
 ## Serial
