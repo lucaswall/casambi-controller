@@ -211,6 +211,7 @@ inline Action set_state(const Unit &u, const FixtureType &t, uint8_t const base[
 // channel < 0 is the whole unit. Mirrors the Home Assistant integration's choices, so a light
 // behaves the same whichever controller drives it.
 inline Action plan_light(const Unit &u, const FixtureType &t, int channel, const LightCommand &cmd) {
+  if (light_kind(t) == LightKind::None) return Action{};  // the integration makes no light of it
   const Target target{TargetKind::Unit, u.device_id};
   uint8_t base[kMaxState];
   if (u.reported) {

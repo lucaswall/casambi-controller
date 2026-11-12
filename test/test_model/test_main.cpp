@@ -43,6 +43,15 @@ static FixtureType relay() {  // CBU-ASD RELAY
   return t;
 }
 
+static FixtureType battery_switch() {  // battery and revision, nothing to light
+  FixtureType t{};
+  t.state_len = 3;
+  t.controls = 2;
+  t.control[0] = {ControlType::Other, 0, 8, 0, true};
+  t.control[1] = {ControlType::Other, 8, 16, 0, true};
+  return t;
+}
+
 static Unit unit(uint8_t id, std::initializer_list<uint8_t> raw, bool on = true) {
   Unit u{};
   u.device_id = id;
@@ -77,12 +86,7 @@ void test_light_kinds() {
   TEST_ASSERT_EQUAL(LightKind::Dimmer, light_kind(ted()));
   TEST_ASSERT_EQUAL(LightKind::Channels, light_kind(two_channel()));
   TEST_ASSERT_EQUAL(LightKind::OnOff, light_kind(relay()));
-  FixtureType sw{};  // a battery switch: battery and revision, nothing to light
-  sw.state_len = 3;
-  sw.controls = 2;
-  sw.control[0] = {ControlType::Other, 0, 8, 0, true};
-  sw.control[1] = {ControlType::Other, 8, 16, 0, true};
-  TEST_ASSERT_EQUAL(LightKind::None, light_kind(sw));
+  TEST_ASSERT_EQUAL(LightKind::None, light_kind(battery_switch()));
 }
 
 void test_default_state_from_the_fixture() {
@@ -207,6 +211,14 @@ void test_level_commands_leave_the_local_state_alone() {
   TEST_ASSERT_EQUAL_HEX8(0x22, u.raw[0]);
 }
 
+// The integration makes no light of it, so neither a level nor a state goes to it.
+void test_a_unit_with_nothing_to_light_gets_no_command() {
+  const Unit u = unit(9, {0x50, 0x01, 0x00});
+  TEST_ASSERT_FALSE(plan_light(u, battery_switch(), -1, {true, -1}).valid);
+  TEST_ASSERT_FALSE(plan_light(u, battery_switch(), -1, {true, 128}).valid);
+  TEST_ASSERT_FALSE(plan_light(u, battery_switch(), -1, {false, -1}).valid);
+}
+
 void test_scene_recall() {
   const Action a = plan_scene(11);
   TEST_ASSERT_EQUAL(OpCode::SetLevel, a.op);
@@ -232,6 +244,7 @@ int main() {
   RUN_TEST(test_a_whole_unit_never_reported_starts_from_its_defaults);
   RUN_TEST(test_consecutive_channel_commands_build_on_each_other);
   RUN_TEST(test_level_commands_leave_the_local_state_alone);
+  RUN_TEST(test_a_unit_with_nothing_to_light_gets_no_command);
   RUN_TEST(test_scene_recall);
   return UNITY_END();
 }

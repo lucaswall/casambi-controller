@@ -14,7 +14,9 @@ Assistant through MQTT discovery.
 - **Needs the cloud once**: the network's keys, units and fixture types are fetched from the
   Casambi cloud and stored in flash; after that only WiFi and Bluetooth.
 - **A page for a phone** at `http://casambi-controller.local/`: the link, every light with its
-  controls, scenes, what the radio hears, the log. OTA updates, serial-free.
+  controls, scenes, what the radio hears, the log. Where `.local` does not resolve, the board's IP
+  address works, and so does the router's name for it under `.lan`, `.home`, `.home.arpa`,
+  `.internal` or `.localdomain`; any other name is refused. OTA updates, serial-free.
 
 ## Setup
 

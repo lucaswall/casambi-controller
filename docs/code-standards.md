@@ -61,8 +61,9 @@ working. Treat its design with the same seriousness as the radio path.
 - **Never redraw over an edit in progress.** A slider being dragged keeps its position; rows are
   replaced when the *set* of lights changes, not on every poll.
 - **Design for the list being long.** Thirty lights is a normal house: one compact line each.
-- **Say what happened, not what failed.** "The link is down; it goes out when the link is back"
-  beats a status code. If a command did not take effect, the page must not look as though it did.
+- **Say what happened, not what failed.** "The link is down; held for 15 s and sent if it is back
+  by then" beats a status code. If a command did not take effect, the page must not look as
+  though it did.
 - **Escape everything that came from somewhere else.** Unit and scene names come from the Casambi
   app. The page uses `textContent`, never `innerHTML`; JSON is built with ArduinoJson.
 

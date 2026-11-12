@@ -39,25 +39,36 @@ inline bool equalsIgnoreCase(const char *a, size_t aLen, const char *b) {
   return i == aLen && b[i] == '\0';
 }
 
-// Hostnames are case-insensitive; a port is not part of the name. Three ways this device is
-// legitimately reached: its mDNS name, that name with .local, and its address.
+// Zones no one can register in public DNS, so no rebinding page owns <hostname>.<zone>; routers
+// put their DHCP names in them. fritz.box is not here: .box is a public TLD.
+constexpr const char *kLocalZones[] = {"local", "lan", "home", "home.arpa", "internal", "localdomain"};
+
+// Hostnames are case-insensitive; a port is not part of the name. The device is reached by its
+// mDNS name, its address, or its name in one of the zones above.
 inline bool hostIsOurs(const char *host, const char *hostname, const char *ip) {
-  if (host == nullptr || hostname == nullptr || host[0] == '\0') {
+  if (host == nullptr || hostname == nullptr) {
     return false;
   }
-  const size_t n = authorityLen(host);
+  size_t n = authorityLen(host);
+  if (n > 0 && host[n - 1] == '.') {
+    n--;  // a fully qualified name may end in the root's dot
+  }
   if (n == 0) {
     return false;
   }
-  if (equalsIgnoreCase(host, n, hostname)) {
-    return true;
-  }
-  if (equalsIgnoreCase(host, n, ip)) {
+  if (equalsIgnoreCase(host, n, hostname) || equalsIgnoreCase(host, n, ip)) {
     return true;
   }
   const size_t hn = strlen(hostname);
-  return n == hn + 6 && equalsIgnoreCase(host, hn, hostname) &&
-         equalsIgnoreCase(host + hn, 6, ".local");
+  if (hn == 0 || n <= hn + 1 || host[hn] != '.' || !equalsIgnoreCase(host, hn, hostname)) {
+    return false;
+  }
+  for (const char *zone : kLocalZones) {
+    if (equalsIgnoreCase(host + hn + 1, n - hn - 1, zone)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // The Origin's authority must be the Host. The second check, never the only one.

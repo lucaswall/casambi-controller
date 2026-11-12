@@ -2,6 +2,8 @@
 // The status and control page, served from flash. Self-contained: it is opened from a phone under
 // the lights, and a CDN round trip is the one thing that would make it hang. Everything shown
 // arrives through textContent, never innerHTML: unit and scene names come from the Casambi app.
+// A slider is held by pointer events, not focus: Safari never focuses a range input, so a poll
+// would move it under the finger, and Chrome keeps it focused long after release.
 
 namespace casambi::web {
 
@@ -33,6 +35,7 @@ h2 button{margin-left:auto}
 .row input[type=range]{grid-column:2/4;width:100%;accent-color:var(--acc)}
 button{background:var(--line);color:var(--fg);border:0;border-radius:8px;padding:6px 12px;font:inherit;font-size:13px}
 button:active{background:var(--acc)}
+button:disabled{opacity:.5}
 .scenes{display:flex;flex-wrap:wrap;gap:6px}
 #msg{min-height:1.4em;color:var(--dim);font-size:13px;margin:0 0 8px}
 pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;max-height:340px;overflow:auto}
@@ -54,27 +57,35 @@ const dur=s=>{if(s===null||s===undefined)return"-";s=Math.max(0,Math.floor(s));c
 const ago=s=>s===null||s===undefined?"never":dur(s)+" ago";
 const dbm=v=>v===null||v===undefined?"-":v+" dBm";
 const pct=b=>Math.round(b*100/255)+"%";
+const kb=b=>(b/1024).toFixed(1)+" KB";
+const limit=()=>AbortSignal.timeout?AbortSignal.timeout(10000):undefined;
+const get=url=>fetch(url,{cache:"no-store",signal:limit()});
 async function post(url,done){
- try{const r=await fetch(url,{method:"POST"});const t=(await r.text()).trim();$("msg").textContent=r.ok?(done||t):t;$("msg").className=r.ok?"":"bad"}
- catch(e){$("msg").textContent="the controller did not answer";$("msg").className="bad"}
+ const m=$("msg");
+ try{const r=await fetch(url,{method:"POST",signal:limit()}),t=(await r.text()).trim(),sent=r.status===200&&done;
+  m.textContent=sent?done:t;m.className=sent||r.ok&&!done?"":r.ok?"warn":"bad"}
+ catch(e){m.textContent="the controller did not answer";m.className="bad"}
 }
 let lightKey="";const lightRows=new Map();
 function lightRow(l){
- const key=l.id+":"+l.channel,row=el("div","row"),dot=el("span","dot"),name=el("div","name"),ctl=el("div","ctl");
- const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):"");
- name.append(document.createTextNode(label+" "),el("small",null,""));
- const arg="id="+l.id+(l.channel>=0?"&ch="+l.channel:"");
- const on=el("button",null,"On"),off=el("button",null,"Off");
- on.onclick=()=>post("/api/light?"+arg+"&state=on",label+": on");
- off.onclick=()=>post("/api/light?"+arg+"&state=off",label+": off");
- ctl.append(on,off);row.append(dot,name,ctl);
- let range=null;
+ const row=el("div","row"),dot=el("span","dot"),name=el("div","name"),small=el("small"),rec={dot,small,range:null,until:0};
+ const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):""),arg="id="+l.id+(l.channel>=0?"&ch="+l.channel:"");
+ name.append(document.createTextNode(label+" "),small);row.append(dot,name);
+ if(l.kind!=="none"){
+  const ctl=el("div","ctl"),on=el("button",null,"On"),off=el("button",null,"Off");
+  on.onclick=()=>post("/api/light?"+arg+"&state=on",label+": on");
+  off.onclick=()=>post("/api/light?"+arg+"&state=off",label+": off");
+  ctl.append(on,off);row.append(ctl);
+ }
  if(l.kind==="dimmer"||l.kind==="channels"){
-  range=el("input");range.type="range";range.min=1;range.max=255;
-  range.onchange=()=>post("/api/light?"+arg+"&state=on&brightness="+range.value,label+": "+pct(range.value));
+  const range=rec.range=el("input"),hold=ms=>{rec.until=Date.now()+ms};
+  range.type="range";range.min=1;range.max=255;
+  range.onpointerdown=range.oninput=()=>hold(10000);
+  range.onpointerup=range.onpointercancel=()=>hold(4000);
+  range.onchange=()=>{hold(4000);post("/api/light?"+arg+"&state=on&brightness="+range.value,label+": "+pct(range.value))};
   row.append(range);
  }
- lightRows.set(key,{dot,small:name.querySelector("small"),range});
+ lightRows.set(l.id+":"+l.channel,rec);
  return row;
 }
 function lights(list){
@@ -82,9 +93,9 @@ function lights(list){
  if(key!==lightKey){lightKey=key;lightRows.clear();$("lights").replaceChildren(...list.map(lightRow))}
  for(const l of list){
   const r=lightRows.get(l.id+":"+l.channel);if(!r)continue;
-  r.dot.className="dot"+(!l.reported||!l.online?" gone":l.on?" on":"");
-  r.small.textContent=!l.reported?"no report yet":!l.online?"offline":(l.on?"on":"off")+(l.brightness!==undefined&&l.on?" "+pct(l.brightness):"")+" · "+l.model;
-  if(r.range&&l.brightness!==undefined&&document.activeElement!==r.range)r.range.value=Math.max(1,l.brightness);
+  r.dot.className="dot"+(l.kind==="none"?"":!l.reported||!l.online?" gone":l.on?" on":"");
+  r.small.textContent=(l.kind==="none"?"not a light":!l.reported?"no report yet":!l.online?"offline":(l.on?"on":"off")+(l.brightness!==undefined&&l.on?" "+pct(l.brightness):""))+" · "+l.model;
+  if(r.range&&l.brightness!==undefined&&Date.now()>r.until)r.range.value=Math.max(1,l.brightness);
  }
 }
 let sceneKey="";
@@ -97,31 +108,47 @@ $("refresh").onclick=()=>post("/api/refresh");
 $("survey").onclick=()=>post("/api/survey");
 const req=r=>r?" · last "+r.interval_min_ms+"-"+r.interval_max_ms+" ms, latency "+r.latency+", "+r.timeout_ms+" ms timeout":"";
 async function status(){
+ let why="unreachable";
  try{
-  const s=await (await fetch("/api/status",{cache:"no-store"})).json(),k=s.link;
+  const r=await get("/api/status");
+  if(!r.ok){why=(await r.text()).trim()||why;throw 0}
+  const s=await r.json(),k=s.link,n=s.network,d=s.device,g=s.heard.find(a=>a.network);
   rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["gateway",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
-   ["gateway signal",dbm(k.gateway_rssi)],["link signal",dbm(k.link_rssi)],["session",k.ready?dur(k.session_s):"-"],["last valid packet",k.ready?ago(k.valid_rx_age_s):"-"],["longest session",dur(k.longest_s)],
-   ["drops",k.drops,k.drops?"warn":""],["last reconnect",k.last_reconnect_ms?(k.last_reconnect_ms/1000).toFixed(1)+" s":"-"],
-   ["last disconnect",k.last_disconnect||"-"],["attempts / sessions",k.attempts+" / "+k.sessions],["failed attempts",k.failures,k.failures?"warn":""],
-   ["last failure",k.last_failure||"-"],["interval",k.interval_ms?k.interval_ms+" ms":"-"],["supervision timeout",k.supervision_ms?k.supervision_ms+" ms":"-"],
-   ["gateway parameter requests",k.param_requests+req(k.param_request)],["mtu",k.mtu||"-"],["packets in / out",k.packets_in+" / "+k.packets_out],
-   ["bad packets",k.bad_packets,k.bad_packets?"warn":""],["switch packets",k.switch_packets],["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
+   ["signal","link "+dbm(k.link_rssi)+" · gateway "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
+   ["session",k.ready?dur(k.session_s)+" · last valid packet "+ago(k.valid_rx_age_s):"-"],["longest session",dur(k.longest_s)],
+   ["connection",k.interval_ms?k.interval_ms+" ms interval · "+k.supervision_ms+" ms timeout · mtu "+k.mtu:"-"],
+   ["gateway requests",k.param_requests+req(k.param_request)],
+   ["attempts / sessions",k.attempts+" / "+k.sessions+(k.failures?" · "+k.failures+" failed":""),k.failures?"warn":""],["last failure",k.last_failure||"-"],
+   ["drops",k.drops+(k.last_reconnect_ms?" · last back in "+(k.last_reconnect_ms/1000).toFixed(1)+" s":""),k.drops?"warn":""],["last disconnect",k.last_disconnect||"-"],
+   ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets+" · switch "+k.switch_packets,k.bad_packets?"warn":""],
+   ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
   lights(s.lights);scenes(s.scenes);
-  $("survey").textContent=k.surveying?"Listening…":"Listen";
+  $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
   rows($("heard"),s.heard.length?s.heard.map(a=>[a.network?"network "+a.address:a.unit<0?"network data from "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")",
-   dbm(a.rssi)+" · "+dur(a.age_s)+" ago"+(a.connectable?" · connectable":""),a.network?"ok":""]):[["nothing yet","-"]]);
-  const n=s.network;
+   dbm(a.rssi)+" · "+ago(a.age_s)+(a.connectable?" · connectable":a.network?" · not connectable":""),a.network?(a.connectable?"ok":"warn"):""]):[["nothing yet","-"]]);
   rows($("network"),[["name",n.name||"-"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
-  const d=s.device;
   rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)],["reset",d.reset,/PANIC|WATCHDOG|BROWNOUT/.test(d.reset)?"bad":""],
-   ["heap",d.heap+" B (min "+d.heap_min+", largest block "+d.heap_max_block+")"],["stack free","loop "+d.stack_loop_free+" B · mesh "+d.stack_mesh_free+" B"],["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
-   ["mqtt",d.mqtt,d.mqtt==="connected"?"ok":"warn"],["last publish",ago(d.mqtt_publish_age_s)],["mqtt reconnects",d.mqtt_reconnects],["errors logged",d.errors,d.errors?"warn":""]]);
+   ["heap",kb(d.heap)+" free · min "+kb(d.heap_min)+" · largest block "+kb(d.heap_max_block)],["stack free","loop "+d.stack_loop_free+" B · mesh "+d.stack_mesh_free+" B"],
+   ["wifi",d.wifi?d.ip+" · "+d.wifi_rssi+" dBm":"down",d.wifi?"ok":"bad"],
+   ["mqtt",d.mqtt+" · last publish "+ago(d.mqtt_publish_age_s)+" · "+d.mqtt_reconnects+" reconnects",d.mqtt==="connected"?"ok":"warn"],["errors logged",d.errors,d.errors?"warn":""]]);
   $("stale").textContent="updated "+new Date().toLocaleTimeString();$("stale").className="";
- }catch(e){$("stale").textContent="unreachable";$("stale").className="warn"}
+  return d.errors;
+ }catch(e){$("stale").textContent=why;$("stale").className="warn"}
 }
-async function text(url,id){try{const t=await (await fetch(url,{cache:"no-store"})).text(),p=$(id),end=p.scrollTop+p.clientHeight>=p.scrollHeight-4;p.textContent=t||"(none)";if(end)p.scrollTop=p.scrollHeight}catch(e){}}
-function tick(){status();text("/errors","errors");text("/log","log")}
-tick();setInterval(tick,3000);
+async function text(url,id){
+ try{const r=await get(url);if(!r.ok)return false;const t=await r.text(),p=$(id),end=p.scrollTop+p.clientHeight>=p.scrollHeight-4;p.textContent=t||"(none)";if(end)p.scrollTop=p.scrollHeight;return true}
+ catch(e){return false}
+}
+let ticks=0,errorsShown=-1;
+async function tick(){
+ try{
+  if(document.hidden)return;
+  const errors=await status();
+  if(errors!==undefined&&errors!==errorsShown&&await text("/errors","errors"))errorsShown=errors;
+  if(ticks++%2===0)await text("/log","log");
+ }finally{setTimeout(tick,3000)}
+}
+tick();
 </script></body></html>
 )HTML";
 

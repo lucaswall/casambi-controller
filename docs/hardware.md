@@ -22,8 +22,8 @@ strongly, how long ago and whether it accepts connections; the gateway (the unit
 session) should read better than -80 dBm. The first scan after boot listens for its full six
 seconds to fill the list. After that the board scans only to reconnect, so the list ages; press
 **Listen** to hear everything again. During a session that is a ten-second scan at a tenth of the
-radio's time beside the live link; the unit holding the session is not heard then, and its
-"link signal" is the number to read.
+radio's time beside the live link; the unit holding the session is not heard then, and the link
+figure in the Mesh link card's signal row is the number to read.
 
 The ESP32 shares one 2.4 GHz radio between WiFi and Bluetooth, so the WiFi signal where it sits
 matters too: a weak WiFi link spends more airtime retransmitting, which is airtime the mesh

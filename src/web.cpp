@@ -18,6 +18,7 @@
 #include "ha_mqtt.h"
 #include "net.h"
 #include "page.h"
+#include "timing.h"
 
 namespace casambi::web {
 namespace {
@@ -40,17 +41,49 @@ const char *kind_name(LightKind k) {
   }
 }
 
+constexpr size_t kChunkHead = 6;      // "%04x\r\n": leading zeros keep it one width
+constexpr size_t kChunkBody = 1400;   // about one TCP segment
+
+// One write per chunk, framed in place. A short write closes the client: one that stopped reading
+// then costs one write's timeout, not one per line.
+bool write_chunk(NetworkClient &client, char *chunk, size_t body, bool framed) {
+  const char *start = chunk + kChunkHead;
+  size_t len = body;
+  if (framed) {
+    char head[kChunkHead + 1];
+    snprintf(head, sizeof head, "%04x\r\n", static_cast<unsigned>(body));
+    memcpy(chunk, head, kChunkHead);
+    memcpy(chunk + kChunkHead + body, "\r\n", 2);
+    start = chunk;
+    len = body + kChunkHead + 2;
+  }
+  if (client.write(start, len) == len) return true;
+  client.stop();
+  return false;
+}
+
+// A segment's worth of lines at a time rather than three writes per line: the radio is shared
+// with the mesh link. WebServer ends the chunked body itself once the handler returns.
 void send_log(bool errors) {
   server.sendHeader("Cache-Control", "no-store");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/plain; charset=utf-8", "");
-  char line[LOG_LINE_LEN + 32];
+  const bool framed = server.version() != "HTTP/1.0";  // WebServer chunks only from HTTP/1.1 on
+  char chunk[kChunkHead + kChunkBody + 2], line[LOG_LINE_LEN + 32];
+  size_t used = 0;
   const uint8_t n = log_count(errors);
-  for (uint8_t i = 0; i < n && log_render(errors, i, line, sizeof line); i++) {
-    server.sendContent(line);
-    server.sendContent("\n");
+  for (uint8_t i = 0;; i++) {
+    const bool more = i < n && log_render(errors, i, line, sizeof line);
+    const size_t len = more ? strlen(line) + 1 : 0;
+    if (used > 0 && (!more || used + len > kChunkBody)) {
+      if (!write_chunk(server.client(), chunk, used, framed)) return;
+      used = 0;
+    }
+    if (!more) return;
+    memcpy(chunk + kChunkHead + used, line, len - 1);
+    chunk[kChunkHead + used + len - 1] = '\n';
+    used += len;
   }
-  server.sendContent("");
 }
 
 // A number, or null when there is none yet: the page shows a dash rather than a zero.
@@ -190,26 +223,49 @@ void send_status() {
   number_or_null(dev["mqtt_publish_age_s"], pub >= 0, pub);
   dev["mqtt_reconnects"] = ha_mqtt::reconnects();
 
+  // Grown 31 bytes at a time, the String reallocates some two hundred times and truncates the
+  // JSON when one fails; one allocation up front either fits or says so.
   String body;
+  if (!body.reserve(measureJson(doc) + 1)) {
+    server.send(503, "text/plain; charset=utf-8", "low memory\n");
+    return;
+  }
   serializeJson(doc, body);
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", body);
 }
 
-// Every endpoint that changes something: the Host must be a name this device answers to, and a
-// browser's Origin, when it sends one, must be that same host. See include/http_origin.h.
+// A scanner or a stale bookmark repeats itself every few seconds, and none of it is a fault of
+// this device: a line a minute in the log, never the fault ring.
+void note_refusal(const char *what) {
+  static bool noted = false;
+  static uint32_t at = 0;
+  if (noted && !elapsed(millis(), at, 60000)) return;
+  noted = true;
+  at = millis();
+  logline("web", "refused %s, Host '%s'", what, server.hostHeader().c_str());
+}
+
+// Every request: the Host must be a name this device answers to, or a DNS-rebinding page reads
+// the names, the addresses and the log as its own. See include/http_origin.h.
+bool host_is_ours(WebServer &s, Middleware::Callback next) {
+  if (http::hostIsOurs(s.hostHeader().c_str(), g_hostname, net::ip())) return next();
+  char text[96];
+  snprintf(text, sizeof text, "open http://%s.local/ or the board's IP address\n", g_hostname);
+  s.send(403, "text/plain; charset=utf-8", text);
+  note_refusal("a request");
+  return true;
+}
+
+// Every endpoint that changes something: a browser's Origin, when it sends one, must be the Host
+// the middleware has already checked.
 bool same_origin() {
-  const String host = server.hostHeader();
-  if (!http::hostIsOurs(host.c_str(), g_hostname, net::ip())) {
-    server.send(403, "text/plain", "request refused: unrecognised Host\n");
-    logerror("web", "refused Host '%s'", host.c_str());
-    return false;
-  }
-  if (!server.hasHeader("Origin") || http::originMatchesHost(server.header("Origin").c_str(), host.c_str())) {
+  if (!server.hasHeader("Origin") ||
+      http::originMatchesHost(server.header("Origin").c_str(), server.hostHeader().c_str())) {
     return true;
   }
-  server.send(403, "text/plain", "cross-origin request refused\n");
-  logerror("web", "cross-origin POST refused");
+  server.send(403, "text/plain; charset=utf-8", "cross-origin request refused\n");
+  note_refusal("a cross-origin POST");
   return false;
 }
 
@@ -226,6 +282,33 @@ void reply(int code, const char *text) {
   server.send(code, "text/plain; charset=utf-8", text);
 }
 
+// 200 only while the link is up: a held command expires if the link is not back in time.
+void queued(bool taken) {
+  if (!taken) {
+    reply(503, "not sent: the controller could not take it; the reason is under Errors\n");
+  } else if (mesh::ready()) {
+    reply(200, "sent\n");
+  } else {
+    char text[80];
+    snprintf(text, sizeof text, "the link is down; held for %u s and sent if it is back by then\n",
+             static_cast<unsigned>(kPendingMaxAgeMs / 1000));
+    reply(202, text);
+  }
+}
+
+// Checked here so the reply can say so: the mesh would discard it after the page had said sent.
+bool is_light(uint8_t id, int channel) {
+  mesh::ModelLock hold;
+  const int i = g_network->unit_index(id);
+  const FixtureType *t = i >= 0 ? g_network->type_of(g_network->units[i]) : nullptr;
+  return t && light_kind(*t) != LightKind::None && channel < count_controls(*t, ControlType::Dimmer);
+}
+
+bool is_scene(uint8_t id) {
+  mesh::ModelLock hold;
+  return g_network->scene_index(id) >= 0;
+}
+
 void light() {
   if (!same_origin()) return;
   long id = 0, ch = -1, brightness = -1;
@@ -239,14 +322,17 @@ void light() {
     reply(400, "state must be on or off\n");
     return;
   }
+  if (!is_light(static_cast<uint8_t>(id), static_cast<int>(ch))) {
+    reply(404, "that unit is not a light\n");
+    return;
+  }
   Command c{};
   c.kind = Command::Kind::Light;
   c.id = static_cast<uint8_t>(id);
   c.channel = static_cast<int8_t>(ch);
   c.light = {state == "on", static_cast<int16_t>(brightness)};
   c.at_ms = millis();
-  mesh::submit(c);
-  reply(202, mesh::ready() ? "sent\n" : "the link is down; it goes out when the link is back\n");
+  queued(mesh::submit(c));
 }
 
 void scene() {
@@ -256,20 +342,25 @@ void scene() {
     reply(400, "id 0-255, please\n");
     return;
   }
+  if (!is_scene(static_cast<uint8_t>(id))) {
+    reply(404, "no such scene\n");
+    return;
+  }
   Command c{};
   c.kind = Command::Kind::Scene;
   c.id = static_cast<uint8_t>(id);
   c.channel = -1;
   c.at_ms = millis();
-  mesh::submit(c);
-  reply(202, mesh::ready() ? "sent\n" : "the link is down; it goes out when the link is back\n");
+  queued(mesh::submit(c));
 }
 
 void start() {
   server.collectHeaders(kCollected, sizeof kCollected / sizeof kCollected[0]);
+  server.addMiddleware(host_is_ours);
   server.on("/", HTTP_GET, [] {
     server.sendHeader("Cache-Control", "no-store");
-    server.send(200, "text/html; charset=utf-8", PAGE_HTML);
+    server.sendHeader("X-Frame-Options", "DENY");  // no other page can frame the controls
+    server.send_P(200, "text/html; charset=utf-8", PAGE_HTML, sizeof PAGE_HTML - 1);
   });
   server.on("/api/status", HTTP_GET, send_status);
   server.on("/log", HTTP_GET, [] { send_log(false); });
