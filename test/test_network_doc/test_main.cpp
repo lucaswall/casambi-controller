@@ -137,6 +137,45 @@ void test_fixture_controls() {
   TEST_ASSERT_EQUAL_UINT32(255, t.control[1].def);
 }
 
+// The official app 3.21.1: readOnlyLength sets the read-only prefix when present; a control
+// without an offset follows the one before it.
+void test_read_only_length_and_offsets_by_order() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_INT16(-1, net.types[0].read_only_len);
+  TEST_ASSERT_EQUAL_UINT16(2, read_only_prefix(net.types[0]));
+
+  JsonDocument f;
+  TEST_ASSERT_FALSE(deserializeJson(f, R"({"id": 7, "model": "X", "stateLength": 2, "readOnlyLength": 4,
+    "controls": [{"type": "overheat", "length": 2, "readonly": true},
+                 {"type": "dimmer", "length": 8}]})"));
+  FixtureType t{};
+  TEST_ASSERT_TRUE(doc_detail::parse_fixture(f.as<JsonObjectConst>(), t));
+  TEST_ASSERT_EQUAL_UINT16(0, t.control[0].offset);
+  TEST_ASSERT_EQUAL_UINT16(2, t.control[1].offset);
+  TEST_ASSERT_EQUAL_INT16(4, t.read_only_len);
+  TEST_ASSERT_EQUAL_UINT16(4, read_only_prefix(t));
+  f["readOnlyLength"] = 99;  // never past the state
+  TEST_ASSERT_TRUE(doc_detail::parse_fixture(f.as<JsonObjectConst>(), t));
+  TEST_ASSERT_EQUAL_UINT16(16, read_only_prefix(t));
+}
+
+// The official app 3.21.1 lists only scenes that are neither hidden nor a site's.
+void test_hidden_and_site_scenes_are_left_out() {
+  JsonDocument doc;
+  stored(doc);
+  doc["network"]["scenes"][0]["hidden"] = true;
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(1, net.nscenes);
+  TEST_ASSERT_EQUAL_STRING("Morning", net.scenes[0].name);
+  doc["network"]["scenes"][0]["hidden"] = false;
+  doc["network"]["scenes"][1]["siteSceneID"] = 4;
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));
+  TEST_ASSERT_EQUAL_UINT8(1, net.nscenes);
+  TEST_ASSERT_EQUAL_STRING("Evening", net.scenes[0].name);
+}
+
 void test_missing_fixture_types_are_listed_once() {
   JsonDocument doc;
   stored(doc, false);
@@ -327,6 +366,8 @@ int main() {
   RUN_TEST(test_loads_network_units_scenes_and_types);
   RUN_TEST(test_highest_role_key_first_of_equals);
   RUN_TEST(test_fixture_controls);
+  RUN_TEST(test_read_only_length_and_offsets_by_order);
+  RUN_TEST(test_hidden_and_site_scenes_are_left_out);
   RUN_TEST(test_missing_fixture_types_are_listed_once);
   RUN_TEST(test_fixture_ids_above_16_bits_stay_whole);
   RUN_TEST(test_groups_keep_only_their_known_units);

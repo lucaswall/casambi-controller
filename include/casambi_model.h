@@ -38,6 +38,7 @@ struct FixtureType {
   uint32_t id;
   char model[kModelLen];
   uint8_t state_len;
+  int16_t read_only_len = -1;  // the cloud's readOnlyLength in bits; -1 when the fixture has none
   uint8_t controls;
   Control control[kMaxControls];
 };
@@ -316,8 +317,12 @@ inline Action turn_on(Target target) {
 }
 
 // The bits below the first writable control (in list order) belong to the unit: an overheat flag
-// and the like. The official app 3.21.1 sends them as 0 in every SetState.
+// and the like. The official app 3.21.1 sends them as 0 in every SetState, and takes their length
+// from the fixture's readOnlyLength when it has one.
 inline uint16_t read_only_prefix(const FixtureType &t) {
+  if (t.read_only_len >= 0) {
+    return static_cast<uint16_t>(t.read_only_len < t.state_len * 8 ? t.read_only_len : t.state_len * 8);
+  }
   for (uint8_t i = 0; i < t.controls; i++) {
     if (!t.control[i].readonly) return t.control[i].offset;
   }

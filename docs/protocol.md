@@ -13,17 +13,28 @@ A network is known by a Bluetooth address, a role Casambi moves between units: w
 holds it advertises under it — service `0xFE4D`, manufacturer data (company 963) of 7 to 21 bytes
 starting with the network id — and accepts the connection. Each unit also advertises under its own
 address, in at least 23 bytes: the network id at bytes 12–17, its unit id at 18 and
-`flags:3 | protocol:5` at 19 (`parse_advert`, `test_adverts_tell_the_network_from_its_units`;
-the official Android app's layout, as the rankjie fork's `select_gateway` reads it). The network
+`variant:3 | protocol:5` at 19 (`parse_advert`, `test_adverts_tell_the_network_from_its_units`;
+the official Android app's layout, as the rankjie fork's `select_gateway` reads it). The official
+app 3.21.1 reads the rest of that form too: the unit's address at 0–5, fixture type 6–7, vendor 8,
+firmware 9–10, an update state at 11, a per-unit byte at 20, and flags at 21–22, big-endian
+(`0010` Evolution, `0080` the protocol field is valid, `0001` the unit has crashed). The variant is
+the unit's product line (Legacy, Normal, DGW, DC, DG, Plus, PlusMinus), not a flag. The network
 id starts as the configured address and is learned from the short advertisement at that address
 only (`network_id_from`), as the official app takes it; a difference is logged once and shown on
 the page. A short advertisement at any other address is listed as "network data from" it and never
 dialled: other devices repeat it byte for byte (a TV did, in casambi-bt-hass#53).
 
-Any unit of the network takes the session and reaches the whole mesh through it. The Casambi app
-connects to the first unit it sees, usually the strongest (Casambi support article 12000103988),
-and the rankjie fork authenticated through a chosen unit's own address on a real network, the
-first read confirming that unit, and heard as many units as through the network address. Before
+Any unit of the network takes the session and reaches the whole mesh through it. Casambi's support
+article 12000103988 says the app connects to the first unit it sees, usually the strongest; the
+official Android app 3.21.1 itself dials whichever device first sent the network's short
+advertisement, with no signal comparison, and a unit's own address only when no short
+advertisement came after more than 10 matching adverts (its own addresses serve per-unit work:
+pairing, configuration). It connects with Android's autoConnect, redials the same device about
+1 s after any failure with no retry limit, and drops it once its advert has been silent for 60 s.
+The rankjie fork authenticated through a chosen unit's own address on a real network, the first
+read confirming that unit, and heard as many units as through the network address; on this
+board's radio, units' own addresses linked more often than the network address
+(`docs/hardware.md`). Before
 each attempt the board chooses from what its scans heard (`NodePolicy` in
 `include/connect_policy.h`, pinned by `test_connect_policy`), first rule that applies:
 
@@ -160,6 +171,16 @@ Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
 | Recall a scene | `SetLevel` 1, scene target | `FF` |
 | A unit's whole state | `SetState` 48 | the state bytes |
 
+Every operation goes out written with response, as the official app 3.21.1 writes them. The app
+sends a unit's changes as `SetState` only, with the bits below the first writable control as 0
+(the fixture's `readOnlyLength` when it has one); its other opcodes go to groups or every unit:
+`SetTemperature` 3 (one byte, `round((K − max(0, K − 8950) / 2) / 50)`), `SetVertical` 4,
+`SetWhite` 5 and `SetWhiteColorBalance` 6 (one byte each), `SetColorHS` 7 (hue × 1023 LE u16, then
+saturation), `SetColorXY` 54 (x and y × 65535, LE u16 each), `ResumeAutomation` 41 and
+`ActivateTimers` 46 (no payload). `SetLevel` to a scene target with a level below `FF` recalls the
+scene at that level, `00` turns it off. No operation asks the units for their states; they report
+on their own (type 6). The board sends none of these.
+
 ## Incoming packets
 
 After decryption the first byte is the type: 6 unit states, 7 invocation frames, 9 the network's
@@ -257,8 +278,6 @@ From the first run's page and log:
   all.
 - **Exclude the board's WiFi channel from the Bluetooth link's channel map**: drops and slow writes
   against the WiFi channel the Device card shows.
-- **Operations as write-without-response, paced**: the last and longest acknowledged write, and how
-  long a burst of commands takes.
 - **LE Data Length Extension** on each connection: the same write times and the state burst's
   duration; it only helps where packets are split on air.
 - **Resend a light command once** when its target does not report the state within 2 s: commands
@@ -281,14 +300,35 @@ From a switch or the app, with the serial log running:
 - **Xpress presses as Home Assistant events**: the frames of each button pressed short and held.
   The official app 3.21.1 decodes a button event as button = opcode − 29, byte 0 bit 7 pressed; it
   has no long-press field, so a hold would come from timing.
-- **Reseed the network's time from NTP**: what the app sends when it reseeds the time, a phone's
-  Bluetooth log; no public source has its encoding.
+- **Keep the network's clock from NTP**, as the official app 3.21.1 does at each session and every
+  `parameters["time.syncInterval"]` minutes (default 120, at least 15; 0 or less turns it off).
+  Its encoding, read from the app: a packet on characteristic `c9ffde48-ca5a-0002-…`, sealed like
+  the operations but with its own counter from 1 per connection, written with response; body (28
+  bytes, big-endian) `07`, local year:16, month, day, hour, minute, second, the UTC offset in
+  minutes (s16), the next DST change (u32 packed from bit 0: date type 2 bits = 1, year − 2000 8,
+  month 4, day 5, time type 2 = 0, hour 5, minute 6; `00000001` when there is none), the DST shift
+  in minutes (s8), longitude and latitude × 65536 (s32 each), `00 00`, microseconds within the
+  second (u24). It needs the network's `timeZone`, `latitude`, `longitude` and `parameters`, which
+  the stored document drops. Waits for a decision to write the network's clock, then one session
+  whose units still report afterwards.
+- **Confirm delivery with the respond flag** (`0x40` in the operation flags): the app sets it only
+  on operations with a reply (parameters, DALI, identify) and matches the answer, an opcode-0 frame
+  whose handle byte (`0x200`) is the low byte of its origin. Put it on one unit `SetState` and log
+  the frames that carry our origin.
+- **Clear a unit's overheat flag**: the app's `ClearOverheat` (opcode 18, no payload, unit target),
+  offered for a unit whose overheat control reads non-zero.
 
 From the Home Assistant test:
 
-- **Coalesce a burst of per-light commands into one all-units operation**: the log lines saying how
-  many members of an All lights command reached the state in time.
-- **2xDIM channels as child devices**, named from the cloud's per-channel labels (keyed by control
-  offset, casambi-bt-hass#177): the channel lights as they are, first.
+- **Coalesce a burst of per-light commands**, as the official app 3.21.1 does: it keeps the latest
+  state per unit, flushes every 125 ms, and sends units whose states match (read-only bits zeroed)
+  as one `SetState` with target `stateLength << 8 | 11`, flag `0x80`, payload `state ‖ lowest unit
+  id ‖ bitmap` (unit `id` is bit `(id − base) % 8` of byte `(id − base) / 8`, the payload kept at 32
+  bytes at most); a single unit keeps its unit target. It also packs every queued operation into
+  one type-7 packet, up to the gateway's first-read MTU byte less 24. Waits for the log lines
+  saying how many members of an All lights command reached the state in time.
+- **2xDIM channels as child devices**, named from the cloud's per-channel labels: the official app
+  3.21.1 reads a unit's `labels` as `N<control bit offset>` for controls and `B<n>` for buttons
+  (casambi-bt-hass#177 too). Waits for the channel lights as they are, first.
 - **Device manufacturer from the fixture's vendor, model id from the fixture id**: the entities as
   they are, first.

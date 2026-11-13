@@ -5,9 +5,9 @@
 // fetched once runs without the internet.
 //
 //   {"network": {id, name, revision, protocolVersion, keyStore: {keys: [{id, type, role, key}]},
-//                units: [{deviceID, uuid, name, type, firmware}], scenes: [{sceneID, name}],
+//                units: [{deviceID, uuid, name, type, firmware}], scenes: [{sceneID, name, hidden, siteSceneID}],
 //                grid: {cells: [{type, groupID, name, cells: [{type, unit}]}]}},
-//    "fixtures": [{id, model, stateLength, controls: [{type, offset, length, default, readonly}]}]}
+//    "fixtures": [{id, model, stateLength, readOnlyLength, controls: [{type, offset, length, default, readonly}]}]}
 //
 // The keys are the network's credentials. The document never leaves the board; nothing serves
 // it, logs it or publishes it.
@@ -46,6 +46,8 @@ inline void network_filter(JsonDocument &f) {
   JsonObject scene = n["scenes"].add<JsonObject>();
   scene["sceneID"] = true;
   scene["name"] = true;
+  scene["hidden"] = true;
+  scene["siteSceneID"] = true;
   JsonObject cell = n["grid"]["cells"].add<JsonObject>();
   cell["type"] = true;
   cell["groupID"] = true;
@@ -66,6 +68,7 @@ inline void fixture_filter(JsonDocument &f) {
   f["id"] = true;
   f["model"] = true;
   f["stateLength"] = true;
+  f["readOnlyLength"] = true;
   JsonObject c = f["controls"].add<JsonObject>();
   c["type"] = true;
   c["offset"] = true;
@@ -101,8 +104,12 @@ inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
   t.id = j["id"] | uint32_t{0};
   copy(t.model, sizeof t.model, j["model"] | "");
   t.state_len = j["stateLength"] | 0;
+  t.read_only_len = j["readOnlyLength"] | int16_t{-1};
   t.controls = 0;
   if (t.id == 0 || t.state_len == 0 || t.state_len > kMaxState) return false;
+  // The official app 3.21.1 places each control right after the one before; a control without an
+  // offset is placed that way here too.
+  uint16_t next = 0;
   for (JsonObjectConst c : j["controls"].as<JsonArrayConst>()) {
     if (t.controls == kMaxControls) return false;
     Control &ctl = t.control[t.controls++];
@@ -112,8 +119,9 @@ inline bool parse_fixture(JsonObjectConst j, FixtureType &t) {
                : strcasecmp(type, "battery") == 0  ? ControlType::Battery
                : strcasecmp(type, "overheat") == 0 ? ControlType::Overheat
                                                    : ControlType::Other;
-    ctl.offset = c["offset"] | 0;
+    ctl.offset = c["offset"].is<int>() ? c["offset"].as<uint16_t>() : next;
     ctl.length = c["length"] | 0;
+    next = static_cast<uint16_t>(ctl.offset + ctl.length);
     ctl.def = c["default"] | 0;
     ctl.readonly = c["readonly"] | false;
     if (ctl.length == 0 || ctl.length > 32 || ctl.offset + ctl.length > t.state_len * 8) return false;
@@ -193,7 +201,9 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
     if (unit.uuid[0] == '\0') return "a unit has no uuid";
   }
 
+  // The official app 3.21.1 lists only scenes that are neither hidden nor a site's.
   for (JsonObjectConst s : n["scenes"].as<JsonArrayConst>()) {
+    if ((s["hidden"] | false) || (s["siteSceneID"] | 0) != 0) continue;
     if (out.nscenes == kMaxScenes) return "too many scenes";
     const int id = s["sceneID"] | -1;
     if (id < 0 || id > 255) return "a scene id is out of range";

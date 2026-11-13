@@ -199,7 +199,7 @@ inline bool is_network_address(const uint8_t radio[6], const uint8_t network[6])
 // What a Casambi advertisement says, from its manufacturer data (company id 963 first, as the
 // radio delivers it), as the official app reads it (rankjie fork's select_gateway): the short form
 // starts with the network id; a unit's own carries it 12 bytes in, then its unit id and
-// flags:3 | protocol:5. Other devices can repeat the short form (a TV did, casambi-bt-hass#53).
+// variant:3 | protocol:5. Other devices can repeat the short form (a TV did, casambi-bt-hass#53).
 struct AdvertInfo {
   int16_t unit;      // -1: the short form
   uint8_t len;       // after the company id
