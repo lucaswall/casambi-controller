@@ -588,6 +588,8 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
     dev["ip"] = net::ip();
     dev["wifi_rssi"] = net::rssi();
     number_or_null(dev["wifi_channel"], net::connected(), WiFi.channel());
+    number_or_null(dev["wifi_down_s"], !net::connected(), net::down_ms() / 1000);
+    dev["wifi_kicks"] = net::kicks();
     if (net::connected()) {
       dev["bssid"] = WiFi.BSSIDstr();
     } else {
@@ -960,6 +962,8 @@ __attribute__((noinline)) void build_device(JsonObject dev) {
 
   JsonObject wifi = dev["wifi"].to<JsonObject>();
   wifi["connected"] = net::connected();
+  number_or_null(wifi["down_s"], !net::connected(), net::down_ms() / 1000);
+  wifi["kicks"] = net::kicks();
   wifi["hostname"] = g_hostname;
   wifi["mac"] = WiFi.macAddress();
   if (net::connected()) {

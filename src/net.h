@@ -17,6 +17,10 @@ int32_t rssi();
 const char *ip();  // "" while down
 bool clock_trusted();  // NTP has answered since boot
 bool ota_ready();
+// How long the link has been down (0 while up), and how often the station was kicked since boot.
+// Down for 10 minutes outside a radio_off() test restarts the board.
+uint32_t down_ms();
+uint32_t kicks();
 // For tests only: the Wi-Fi radio stopped (esp_wifi_stop) and started again, reconnecting. From any
 // task; the board is unreachable in between. False: the IDF call failed.
 bool radio_off();

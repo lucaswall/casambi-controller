@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 
+#include <atomic>
 #include <ctime>
 
 #include "log.h"
@@ -17,6 +18,11 @@ constexpr const char *kNtpPrimary = "pool.ntp.org";
 constexpr const char *kNtpSecondary = "time.google.com";
 // Any time after the firmware was written: before NTP answers the clock reads 1970.
 constexpr time_t kEpochSane = 1767225600;  // 2026-01-01
+// At its final spot the board is reached only over WiFi, so a link that never comes back must not
+// strand it: the station is kicked every kKickMs while down, and the board restarts after
+// kRestartMs. Seen on hardware: the link dropped and auto-reconnect had not restored it 20 minutes later.
+constexpr uint32_t kKickMs = 90 * 1000;
+constexpr uint32_t kRestartMs = 10 * 60 * 1000;
 
 const char *g_hostname = "";
 const char *g_ota_password = "";
@@ -26,6 +32,27 @@ bool g_ota_started = false;
 bool g_was_up = false;
 bool g_clock_logged = false;
 char g_ip[16] = "";
+std::atomic<uint32_t> g_down_since{0};  // millis() when the link was lost, or boot; meaningless while up
+std::atomic<bool> g_stopped{false};     // radio_off(): down on purpose, for a test
+uint32_t g_last_kick = 0;
+uint32_t g_kicks = 0;
+
+void watch_down() {
+  if (g_stopped) return;
+  const uint32_t now = millis();
+  const uint32_t down = now - g_down_since;
+  if (down >= kRestartMs) {
+    logerror("wifi", "down for %us; restarting", static_cast<unsigned>(down / 1000));
+    restart::now("WiFi stayed down for 10 minutes");
+  }
+  if (down >= kKickMs && now - g_last_kick >= kKickMs) {
+    g_last_kick = now;
+    ++g_kicks;
+    logerror("wifi", "down for %us; asking the station to reconnect (kick %u)", static_cast<unsigned>(down / 1000),
+             static_cast<unsigned>(g_kicks));
+    WiFi.reconnect();
+  }
+}
 
 void arm_ota() {
   ArduinoOTA.setHostname(g_hostname);
@@ -58,6 +85,7 @@ void begin(const char *hostname, const char *ssid, const char *password, const c
   g_hostname = hostname;
   g_ota_password = ota_password;
   g_on_ota_start = on_ota_start;
+  g_down_since = millis();
   WiFi.persistent(false);  // credentials come from secrets.h; nothing to keep in NVS
   WiFi.setHostname(hostname);  // before mode(): the core applies it when the interface starts
   WiFi.mode(WIFI_STA);
@@ -79,10 +107,12 @@ void loop() {
               static_cast<int>(WiFi.channel()), WiFi.BSSIDstr().c_str());
     } else {
       g_ip[0] = '\0';
+      g_down_since = millis();
       // The station reconnects on its own; mDNS and the OTA listener come back with it.
       logerror("wifi", "lost, reconnecting");
     }
   }
+  if (!up) watch_down();
   if (up && !g_ota_ready) arm_ota();
   if (g_ota_ready) ArduinoOTA.handle();
   if (!g_clock_logged && clock_trusted()) {
@@ -104,8 +134,19 @@ bool ota_ready() { return g_ota_ready; }
 
 void modem_sleep(bool on) { WiFi.setSleep(on); }
 
-bool radio_off() { return esp_wifi_stop() == ESP_OK; }
+uint32_t down_ms() { return connected() ? 0 : millis() - g_down_since; }
 
-bool radio_on() { return esp_wifi_start() == ESP_OK && esp_wifi_connect() == ESP_OK; }
+uint32_t kicks() { return g_kicks; }
+
+bool radio_off() {
+  g_stopped = true;
+  return esp_wifi_stop() == ESP_OK;
+}
+
+bool radio_on() {
+  g_down_since = millis();
+  g_stopped = false;
+  return esp_wifi_start() == ESP_OK && esp_wifi_connect() == ESP_OK;
+}
 
 }  // namespace casambi::net
