@@ -1,5 +1,16 @@
 # casambi-controller
 
+> **Status: closed (2026-11-13).** Superseded by
+> [casambi-bridge](https://github.com/lucaswall/casambi-bridge), a Linux service that runs the
+> same protocol, API and page on a standard Bluetooth adapter. The firmware works: the cloud
+> fetch, the handshake and full sessions ran on the board. But the ESP32 it was tested on could
+> not keep links. From its final spot it got 0 sessions in more than 500 dials, and its crystal
+> measured +25 to +33 ppm against Espressif's ±10 ppm rule. At the same spot, an Intel laptop
+> adapter dialling the same units linked on about 3 dials in 4. It held full sessions every time
+> (5 of 5, every unit reporting). So the fault is that board's radio, not the location or the
+> network. `docs/hardware.md` § "What the radio test found" has the figures. The code stays
+> here as it was last flashed; nothing is maintained.
+
 An ESP32 that puts a Casambi lighting network on Home Assistant. It holds the Bluetooth session
 with the network itself, so the radio sits among the lights and Home Assistant talks to it over
 MQTT. Every light, every channel of a multi-channel unit, every Casambi group and every scene

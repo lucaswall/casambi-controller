@@ -237,3 +237,21 @@ On a first test beside casambi_bt, watch the board's first sessions. If it canno
 sessions end within seconds of becoming ready, disable that integration's entry in Home Assistant
 and close the app on nearby phones for the test; turning the entry back on afterwards shows
 whether the two can share the network.
+
+## What the radio test found
+
+On the board this firmware was tested on, links were the weak part from the start. From its final
+spot it got 0 sessions in more than 500 dials. Wi-Fi coexistence, modem sleep, connection
+parameters, TX power and a 500 ppm sleep-clock declaration made no difference. A phone on the
+same spot linked to the network address 5 times out of 5. The board's crystal measured +25 to
++33 ppm against Espressif's ±10 ppm design rule. Espressif's checklist names frequency offset as
+the next thing to check once software is ruled out for Bluetooth connection failures.
+
+An Intel laptop Bluetooth adapter (driven over raw HCI, link layer only) was then tested in the
+same room. It heard the units no better than the board did, and linked on 15 to 16 of 20 dials
+against the board's 0. The units answered its scan requests on about 60% of adverts, against 2
+answers in total for the board. Driving a full session from it (GATT, key exchange,
+authentication, the state burst) worked in 5 runs of 5. Every unit reported, and the gateway's
+proof of the network key matched. So the location and the network were never the problem; that
+board's radio was. Another ESP32 board was never tried, so whether the fault is that one board or
+the chip family is open.
