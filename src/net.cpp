@@ -36,6 +36,7 @@ std::atomic<uint32_t> g_down_since{0};  // millis() when the link was lost, or b
 std::atomic<bool> g_stopped{false};     // radio_off(): down on purpose, for a test
 uint32_t g_last_kick = 0;
 uint32_t g_kicks = 0;
+uint32_t g_up_since = 0;  // millis() when the link last came up
 
 void watch_down() {
   if (g_stopped) return;
@@ -102,6 +103,7 @@ void loop() {
   if (up != g_was_up) {
     g_was_up = up;
     if (up) {
+      g_up_since = millis();
       snprintf(g_ip, sizeof g_ip, "%s", WiFi.localIP().toString().c_str());
       logline("wifi", "up, ip %s, rssi %d dBm, channel %d, BSSID %s", g_ip, static_cast<int>(WiFi.RSSI()),
               static_cast<int>(WiFi.channel()), WiFi.BSSIDstr().c_str());
@@ -137,6 +139,8 @@ void modem_sleep(bool on) { WiFi.setSleep(on); }
 uint32_t down_ms() { return connected() ? 0 : millis() - g_down_since; }
 
 uint32_t kicks() { return g_kicks; }
+
+uint32_t up_ms() { return connected() && g_was_up ? millis() - g_up_since : 0; }
 
 bool radio_off() {
   g_stopped = true;

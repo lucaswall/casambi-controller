@@ -166,12 +166,19 @@ static void retract_gone(const JsonDocument &doc) {
 // Measured on the board: a fetch that started below these starved the heap.
 static constexpr uint32_t kTlsFreeMin = 55000;
 static constexpr uint32_t kTlsBlockMin = 20000;
+// Arduino-ESP32 3.3's NetworkManager::hostByName clears lwIP's DNS cache without the TCPIP core lock
+// on its first call after an address appears. With SNTP's own lookup still pending, that lookup's
+// callback then runs on this task and lwIP asserts ("Required to lock TCPIP core functionality",
+// udp_new_ip_type): seen on the board, a fetch-first boot that panicked. The first HTTPS request
+// waits for NTP to answer, when no lookup is pending, or this long after WiFi came up.
+static constexpr uint32_t kDnsSettleMs = 15000;
 
 static void check_cloud() {
   // Before an OTA image is kept, the reboot a changed network takes would roll the image back.
   if (network_loaded && !image_kept && !hold_mesh) return;
   // After net::loop() has seen WiFi up: OTA, mDNS and the clock start there, not hours later.
   if (!net::ota_ready() || !net::connected() || !address_ok || !schedule.due(millis(), cloud_asked, network_loaded)) return;
+  if (!net::clock_trusted() && net::up_ms() < kDnsSettleMs) return;
   // Beside Bluetooth only with the heap a TLS session needs. A check that must happen reboots to
   // run before Bluetooth starts; a routine one waits for that or for a boot.
   if (mesh::started() && (ESP.getFreeHeap() < kTlsFreeMin || ESP.getMaxAllocHeap() < kTlsBlockMin)) {
