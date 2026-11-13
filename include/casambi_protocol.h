@@ -45,7 +45,8 @@ inline void reverse32(const uint8_t in[32], uint8_t out[32]) {
 // MTU, unit id and flags, and the 16-byte nonce the whole session is keyed on; some units append
 // two more bytes. The version byte reads as flags:3 | protocol:5 (0x2B = 0x20 | 11). casambi-bt
 // matches it exactly and broke when a firmware update changed it (lkempf/casambi-bt#28, #71);
-// this board cannot take a library update, so it accepts any Evolution value.
+// this board cannot take a library update, so it accepts any Evolution value. The official app
+// 3.21.1 refuses protocol 13 and above; this board tries it, and the log names the version.
 struct DeviceInfo {
   uint8_t mtu;
   uint16_t unit;
@@ -92,10 +93,8 @@ inline size_t key_exchange_response(const uint8_t x_be[32], const uint8_t y_be[3
   return n;
 }
 
-inline bool is_key_exchange_ack(const uint8_t *data, size_t len) { return len == 1 && data[0] == 0x03; }
-
-// Anything else of type 3 during the exchange is the device refusing it.
-inline bool is_key_exchange_refusal(const uint8_t *data, size_t len) { return len > 1 && data[0] == 0x03; }
+// Any type-3 notification, whatever its length, as the official app 3.21.1 takes it.
+inline bool is_key_exchange_ack(const uint8_t *data, size_t len) { return len >= 1 && data[0] == 0x03; }
 
 constexpr size_t kAuthPacketLen = 38;
 
@@ -108,20 +107,31 @@ inline void auth_packet(uint8_t key_id, const uint8_t digest[32], uint8_t out[kA
   memcpy(out + 6, digest, 32);
 }
 
-// The answer, decrypted: 05, a byte that has been 03 in every public answer (probably the key's
-// role), then 32 bytes. casambi-bt reads none of it; lian/esp32-casambi takes 06 as a refusal.
+// The answer, decrypted, as the official app 3.21.1 reads it: 05, the access role the network
+// grants the key (0 denied, 1 user, 2 manager, 3 admin), then, for any role but denied, the
+// gateway's proof that it knows the network key (casambi_crypto.h gateway_proof). The app treats
+// role 0 as no access; 06 is a unit-state packet there, never a refusal. casambi-bt reads none of it.
 constexpr int kAuthAnswerLen = 34;
+constexpr size_t kGatewayProofAt = 2;
 
 enum class AuthAnswer : uint8_t { Accepted, Refused, Unexpected };
 
 inline AuthAnswer auth_answer(const uint8_t *body, int n, int16_t &role) {
   role = -1;
-  if (n < 1) return AuthAnswer::Unexpected;
-  if (body[0] == 0x05) {
-    if (n >= 2) role = body[1];
-    return AuthAnswer::Accepted;
+  if (n < 1 || body[0] != 0x05) return AuthAnswer::Unexpected;
+  if (n < 2) return AuthAnswer::Accepted;
+  role = body[1];
+  return role == 0 ? AuthAnswer::Refused : AuthAnswer::Accepted;
+}
+
+inline const char *access_name(int16_t role) {
+  switch (role) {
+    case 0: return "denied";
+    case 1: return "user";
+    case 2: return "manager";
+    case 3: return "admin";
+    default: return nullptr;
   }
-  return body[0] == 0x06 ? AuthAnswer::Refused : AuthAnswer::Unexpected;
 }
 
 constexpr size_t kOpHeaderLen = 9;

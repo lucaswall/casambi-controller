@@ -47,7 +47,7 @@ each attempt the board chooses from what its scans heard (`NodePolicy` in
 A unit's own address is cooled down for 5 minutes after a failure it caused: no connection, no
 characteristic, no first read, a link drop during the handshake, a key exchange that failed once
 the form is locked (session step 4), a session ended within 30 s of ready, or a roll of the RSSI
-gate. Never for a refused key (`06`, the network's answer) or a key exchange the unlocked form may
+gate. Never for a denied key (access role 0 in the network's answer) or a key exchange the unlocked form may
 have caused. A first read naming another unit than the advertisement did keeps the session (keys
 are network-wide), but that advertisement is not trusted again for the boot. Signal strengths are
 smoothed, a quarter of each new report, and start over after 30 s unheard. Every choice, cool-down,
@@ -72,7 +72,7 @@ The board asks once WiFi is up (a minute after boot when it already holds a netw
 up to 6 hours (10 minutes while no network is stored); "Fetch from cloud" on the page asks at once.
 A fetch gets 90 s in all, and one still running then fails like any other: the main loop waits
 for it, and a loop held for three minutes restarts the board.
-The stored key refused twice in a row (`06`, session step 5) asks the cloud too, at most once an
+The stored key denied twice in a row (access role 0, session step 5) asks the cloud too, at most once an
 hour: Casambi revokes keys on any password or role change, and casambi-bt stayed refused after
 one until its cache was deleted (casambi-bt#20).
 A full answer at the revision already held counts as up to date, where casambi-bt goes by the
@@ -107,15 +107,21 @@ everything in both directions.
    reply and did not get there (a refusal, no answer, a dropped link, a refused key, a session
    that ended early) sends the other form next; a session that gets there locks its form for the
    boot. Reconnect, OTA and the RSSI gate's hang-ups change nothing. Both forms work on real
-   networks, so a flip costs one attempt at most. The device acknowledges with a lone `03`;
-   anything longer of type 3 is a refusal.
+   networks, so a flip costs one attempt at most. The device acknowledges with `03`; like the
+   official app 3.21.1, the board takes any type-3 notification as the ack, whatever its length.
 5. **Authenticate**: packet 1 is `01000000 04 <key id> SHA-256(network key ‖ nonce ‖ session key)`,
    sealed as below. The device answers with one sealed packet. Its MAC is keyed on the session
    key alone, so it verifies whatever network key was sent; the body says whether the key was
-   taken: `05 <byte 1> <32 bytes>`. `06` is a refusal and fails the attempt. Anything else is
-   logged and the session continues, as it would under casambi-bt, which reads none of it.
-   Byte 1 has been `03` in every public answer, for key ids `02`, `03` and `19`: probably the
-   key's role. The 32 bytes are never logged or shown.
+   taken: `05 <role> <proof:32>`, as the official Android app 3.21.1 reads it. The role is the
+   access the network grants the key: `00` denied, `01` user, `02` manager, `03` admin (every
+   public answer: `03`, for key ids `02`, `03` and `19`). Denied fails the attempt as a refused
+   key. The proof is SHA-256(network key ‖ our public key as sent, x then y little-endian ‖
+   session key): only a gateway holding the network key can produce it. The app ends a session
+   whose proof does not match; this board compares it, shows the result as
+   `link.auth.gateway_proof` and logs a mismatch, and will refuse one once a real gateway has
+   matched. `06` is a unit-state packet in the app, not a refusal. Anything else is logged and
+   the session continues, as it would under casambi-bt, which reads none of it. The proof is
+   never logged or shown.
 6. **The state burst.** The units report their states (type 6, below) after the answer: the
    first within 0.8 s of it (2.1 s once, during Home Assistant's startup), in a burst whose gaps
    reach 375 ms, and not always every unit (casambi-bt-hass#33, #35, #41, #94). The session is ready, and held commands go out, once every unit
@@ -172,8 +178,8 @@ and `extra` (flag `10`; `FF` when absent), the state, and `(flags >> 6) & 3` pad
 fork's parser reads them; casambi-bt steps over them. Their meaning is inferred: Casambi's cloud
 API gives a unit a condition (0, 128 or 160 is ok) and an active scene id, so `con` is probably the
 condition and `sid` the active scene. In every public record `con` is `80` and `sid` 1, 4 or 26,
-and `extra` mostly equals the first state byte, an Xpress's too, so it is probably a level rather
-than a battery reading. The board keeps the three per unit and shows them under Raw unit states;
+and `extra` mostly equals the first state byte, an Xpress's too: the official app 3.21.1 reads it as
+the unit's last ON level. The board keeps the three per unit and shows them under Raw unit states;
 they alone never count as a change of state, so a scene recall that moves `sid` republishes nothing.
 
 A type-7 body is a stream of invocation frames, laid out as casambi-bt's `parse_invocation_stream`
@@ -218,7 +224,8 @@ source is restated, never copied; one without a licence gives facts only.
 | **Node selection.** The board dials the strongest light's own advertisement, by the rules under "The network", and goes back to the network address by itself after two failed attempts in a row through units, logged. The network id is read from the configured address's own short advertisement only | dials the network address only, and reads no network id from it | Casambi support article 12000103988: the app connects to the first unit it sees, usually the strongest. The rankjie fork, on a real network: authenticated through a chosen unit's own address, the first read confirming that unit; the advertisement layouts of the official app's `select_gateway`. akumap/esp32-casambi, on ESP32: the network address is a draw among units and can move after a restart. casambi-bt-hass#53: a TV repeated the short form, so no other address is read | Casambi documentation; Apache-2.0; MIT; none, facts only |
 | **RSSI gate.** A link below -85 dBm, read after the state burst, is hung up and dialled again: at most twice, the last draw kept, never while commands are held, never for an attempt asked with Connect via, and only within 8 s of a drop so a reconnect stays inside Home Assistant's 15 s hold | keeps whichever unit answered | akumap/esp32-casambi, on ESP32 hardware: the -85 dBm gate and two re-rolls. The hold-aware budget is this board's | MIT |
 | **State-burst settle.** The session is ready once the units have reported after the authentication answer, 4 s at most (session step 6); held commands are judged at the answer, so the wait does not age them | ready at the answer | the state packets after authentication logged in casambi-bt-hass#33, #35, #41 and #94. Nothing sent changes | none, facts only |
-| **Authentication answer.** `05` is accepted; `06` is a refusal and fails the attempt; anything else is logged and the session continues. Byte 1 is shown as the key's inferred role, and not checked against the key id | reads nothing past the MAC | lian/esp32-casambi, on hardware: `05` and `06`. Ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes, for key ids `02`, `03` and `19` | MIT; none, facts only |
+| **Authentication answer.** `05` with a role above 0 is accepted; role 0 (denied) fails the attempt as a refused key; the gateway's 32-byte proof is compared and shown, not yet enforced; anything else, `06` included, is logged and the session continues. Byte 1 is shown as the access role, and not checked against the key id | reads nothing past the MAC | the official Android app 3.21.1, decompiled here: the role names, the proof and `06` as unit state. lian/esp32-casambi, on hardware: `05` and `06`. Ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes, for key ids `02`, `03` and `19` | MIT; none, facts only |
+| **Read-only state bits.** A `SetState` sends the bits below the fixture's first writable control (an overheat flag) as 0; the tracked state keeps the unit's own value until it reports | casambi-bt-hass sends the state as last reported | the official Android app 3.21.1, decompiled here: it zeroes that prefix before every `SetState`, and clears overheat with a separate operation | none, facts only |
 | **Key exchange.** The official app's 67-byte reply `02 x y 0D 01` first; after any attempt that sent it and did not last 30 s, the other form, until a session in one form lasts and locks it for the boot (session step 4) | 66 bytes, `02 x y 01` | the official Android 3.21.0 app, decompiled in the rankjie fork, and accepted by a real network there. Falls back to casambi-bt's form by itself, logged | Apache-2.0 |
 | **Origin.** 1..255 with the high byte 0, continuing across sessions | counts up from 1 in each session | the official app reads `origin >> 8` as the emitting unit (rankjie fork's notes); casambi-bt's Classic context wraps at 255. Defensive: the values are the ones casambi-bt sends in a session's first 255 commands | Apache-2.0 |
 | **Unit-state optional bytes.** Read as `con`, `sid` and `extra`, kept per unit and shown; `extra` probably mirrors the level. They never count as a change of state | stepped over | the official app's parser, as the rankjie fork's `_parseUnitStates` restates it; the values in casambi-bt-hass#41 and #94. The offsets are casambi-bt's, nothing sent changes | Apache-2.0; none, facts only |
@@ -272,8 +279,8 @@ From Raw unit states:
 From a switch or the app, with the serial log running:
 
 - **Xpress presses as Home Assistant events**: the frames of each button pressed short and held.
-- **Per-channel dimming of the 2xDIM** (opcodes 8–11, `FunctionSetDimmer0`–`3` in the app) instead
-  of `SetState`: the app's own client frame while it dims one channel.
+  The official app 3.21.1 decodes a button event as button = opcode − 29, byte 0 bit 7 pressed; it
+  has no long-press field, so a hold would come from timing.
 - **Reseed the network's time from NTP**: what the app sends when it reseeds the time, a phone's
   Bluetooth log; no public source has its encoding.
 

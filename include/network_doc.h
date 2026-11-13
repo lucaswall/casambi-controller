@@ -141,11 +141,13 @@ inline const char *load_network(JsonVariantConst doc, Network &out) {
   out.protocol = n["protocolVersion"] | 0;
   if (out.protocol < kMinProtocol) return "not an Evolution network (protocol below 10)";
 
-  // The highest role wins, the first of equals: casambi-bt's KeyStore.getKey().
+  // The highest role wins, the first of equals: casambi-bt's KeyStore.getKey(). A role outside
+  // 0-3 counts as 0, as the official app reads it.
   int best_role = -1;
   const char *best_key = nullptr;
   for (JsonObjectConst k : n["keyStore"]["keys"].as<JsonArrayConst>()) {
-    const int role = k["role"] | -1;
+    int role = k["role"] | 0;
+    if (role < 0 || role > 3) role = 0;
     if (role > best_role && k["key"].is<const char *>()) {
       best_role = role;
       best_key = k["key"];

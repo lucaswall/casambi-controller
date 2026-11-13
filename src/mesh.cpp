@@ -599,6 +599,7 @@ void hang_up() {
   g_stats.auth_bytes = -1;
   g_stats.auth_code = -1;
   g_stats.auth_role = -1;
+  g_stats.auth_proof = -1;
 }
 
 // stop() from this task can land while onResult runs on the host task, holding a device that
@@ -946,21 +947,31 @@ bool handshake(End &end) {
   incoming_nonce(g_info.nonce, rx.data, nonce);
   const int n = rx.len < kHeaderLen + kMacLen ? -1 : decrypt_and_verify(g_key, nonce, rx.data, rx.len, body, sizeof body);
   // The MAC is keyed on the session key alone, so it verifies whatever network key was sent; the
-  // body says whether the key was taken. Only 06 fails: casambi-bt reads none of it.
+  // body says whether the key was taken (role 0 is not) and proves the gateway knows the key.
   if (n < 0) return fail_after_reply("the answer did not verify", "the authentication answer did not verify");
   int16_t role = -1;
   const AuthAnswer verdict = auth_answer(body, n, role);
+  // Reported, not yet enforced: the official app refuses a session whose proof does not match.
+  // Enforce once a real gateway has matched on this board (link.auth.gateway_proof).
+  int8_t proof = -1;
+  if (verdict == AuthAnswer::Accepted && n >= static_cast<int>(kGatewayProofAt + 32)) {
+    uint8_t expected[32];
+    gateway_proof(g_net->key, g_net->key_len, answer + 1, g_key, expected);
+    proof = memcmp(expected, body + kGatewayProofAt, 32) == 0 ? 1 : 0;
+    if (!proof) logerror("mesh", "the gateway's proof of the network key did not match: continuing for now");
+  }
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.auth_bytes = static_cast<int16_t>(n);
     g_stats.auth_code = n >= 1 ? body[0] : -1;
     g_stats.auth_role = role;
+    g_stats.auth_proof = proof;
   }
   const bool ask_cloud = g_policy.on_auth(verdict);
   if (verdict == AuthAnswer::Refused) {
     end = End::Refused;
     g_kex_why = "refused the key";
-    fail("the network refused key %u: the stored network may be out of date", g_net->key_id);
+    fail("the network denied key %u access: the stored network may be out of date", g_net->key_id);
     // Taken by the main loop at most hourly; until then the request stays raised and quiet.
     if (ask_cloud && !g_refresh.exchange(true)) {
       logline("mesh", "the network refused key %u twice: asking the cloud for the network", g_net->key_id);
@@ -989,8 +1000,12 @@ bool handshake(End &end) {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.longest_gap_ms = 0;
   }
-  char byte1[32] = "";
-  if (role >= 0) snprintf(byte1, sizeof byte1, ", byte 1 = %d (role, inferred)", role);
+  char byte1[64] = "";
+  if (role >= 0) {
+    const char *access = access_name(role);
+    snprintf(byte1, sizeof byte1, ", access %s%s", access ? access : "unknown role",
+             proof == 1 ? ", gateway proof matched" : proof == 0 ? ", gateway proof MISMATCHED" : "");
+  }
   logline("mesh",
           "handshake with unit %u in %ums: version byte %02x, key exchange: %s, authentication answer %s, %d bytes%s",
           g_info.unit, (unsigned)(answered - start), first.data()[1], form_name(form), code, n, byte1);

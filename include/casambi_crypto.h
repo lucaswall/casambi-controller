@@ -37,6 +37,18 @@ inline void auth_digest(const uint8_t *network_key, size_t key_len, const uint8_
   h.finish(out);
 }
 
+// What the gateway's authentication answer carries after the role, as the official app 3.21.1
+// checks it: SHA-256(network key ‖ our public key as we sent it, x then y, each little-endian ‖
+// session key). Only a gateway holding the network key can produce it.
+inline void gateway_proof(const uint8_t *network_key, size_t key_len, const uint8_t our_key_le[64],
+                          const uint8_t transport[16], uint8_t out[32]) {
+  Sha256 h;
+  h.update(network_key, key_len);
+  h.update(our_key_le, 64);
+  h.update(transport, 16);
+  h.finish(out);
+}
+
 // The two directions build their nonces differently, and mixing them up fails every MAC.
 // Outgoing: the device's nonce with bytes 4..7 replaced by our counter, little-endian.
 inline void outgoing_nonce(const uint8_t device_nonce[16], uint32_t counter, uint8_t out[16]) {

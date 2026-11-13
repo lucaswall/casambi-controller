@@ -147,15 +147,23 @@ void test_is_on_needs_the_flag_and_a_level() {
   TEST_ASSERT_TRUE(unit_is_on(unit(9, {0x63, 0, 0}), battery_switch()));  // nothing to light: the flag
 }
 
-void test_brightness_preserves_read_only_bits() {
+// The official app 3.21.1 zeroes the bits below the first writable control in every SetState;
+// the tracked state keeps the unit's own overheat value until it reports again.
+void test_brightness_zeroes_read_only_bits() {
   const FixtureType t = ted();
-  const Action a = plan_light(unit(12, {0x02, 0x01}), t, -1, {true, 200});
+  Unit u = unit(12, {0x02, 0x01});
+  const Action a = plan_light(u, t, -1, {true, 200});
   TEST_ASSERT_TRUE(a.valid && a.state);
   TEST_ASSERT_EQUAL(OpCode::SetState, a.op);
   TEST_ASSERT_EQUAL_UINT8(12, a.target.id);
   TEST_ASSERT_EQUAL_UINT8(2, a.len);
-  TEST_ASSERT_EQUAL_HEX8(0x22, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x20, a.payload[0]);
   TEST_ASSERT_EQUAL_HEX8(0x03, a.payload[1]);
+  apply_sent_state(u, t, a);
+  TEST_ASSERT_EQUAL_INT(2, overheat_raw(u, t));
+  TEST_ASSERT_EQUAL_UINT(200, to_brightness(get_bits(u.raw, t.state_len, 2, 8), 8));
+  TEST_ASSERT_EQUAL_UINT16(2, read_only_prefix(t));
+  TEST_ASSERT_EQUAL_UINT16(0, read_only_prefix(two_channel()));
 }
 
 void test_on_without_brightness_restores_the_last_level() {
@@ -217,7 +225,7 @@ void test_a_whole_unit_never_reported_starts_from_its_defaults() {
   Unit u = unit(12, {0, 0});
   u.reported = false;
   const Action a = plan_light(u, t, -1, {true, 200});
-  TEST_ASSERT_EQUAL_HEX8(0x21, a.payload[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x20, a.payload[0]);  // the read-only default is not sent: zeroed, as the app does
   TEST_ASSERT_EQUAL_HEX8(0x03, a.payload[1]);
 }
 
@@ -320,7 +328,7 @@ void test_what_a_command_should_leave_reported() {
   TEST_ASSERT_EQUAL(Expect::Kind::On, e.kind);
   e = expect_of(plan_light(unit(12, {0x02, 0x00}), t, -1, {true, 200}));
   TEST_ASSERT_EQUAL(Expect::Kind::State, e.kind);
-  TEST_ASSERT_EQUAL_HEX8(0x22, e.state[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x20, e.state[0]);  // read-only bits are not compared (reached())
   TEST_ASSERT_EQUAL_HEX8(0x03, e.state[1]);
 }
 
@@ -408,7 +416,7 @@ int main() {
   RUN_TEST(test_default_state_from_the_fixture);
   RUN_TEST(test_brightness_scales_to_the_nearest_step);
   RUN_TEST(test_is_on_needs_the_flag_and_a_level);
-  RUN_TEST(test_brightness_preserves_read_only_bits);
+  RUN_TEST(test_brightness_zeroes_read_only_bits);
   RUN_TEST(test_on_without_brightness_restores_the_last_level);
   RUN_TEST(test_off_is_level_zero_for_a_dimmer_and_state_for_a_switch);
   RUN_TEST(test_a_channel_changes_only_its_own_bits);

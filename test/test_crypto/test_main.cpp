@@ -114,6 +114,19 @@ void test_auth_digest_and_its_encryption_as_packet_one() {
              cipher, n);
 }
 
+// Our App-form key as sent (test_protocol's vector), the same network and session keys; the
+// expected digest is hashlib's over the concatenation.
+void test_gateway_proof() {
+  uint8_t key[16], netkey[16], ours[64], proof[32];
+  transport(key);
+  for (int i = 0; i < 16; i++) netkey[i] = static_cast<uint8_t>(0x30 + i);
+  unhex("f39c58483add05d5eaba04735760165f469ea757ff5218081b3daa7c97935ad6"
+        "8512c9e9fc33c5c307d55bf05567dbfd73e45775133aea2162df7253895e1850",
+        ours);
+  gateway_proof(netkey, 16, ours, key, proof);
+  assert_hex("089983f961934de85d751147ee06c90398f30c8dd250244220fec56bb3c788b0", proof, 32);
+}
+
 void test_operation_packet_encrypted_with_counter_two() {
   uint8_t key[16], nonce[16], plain[15], cipher[64];
   transport(key);
@@ -172,6 +185,7 @@ int main() {
   RUN_TEST(test_sha256_split_updates_match_one);
   RUN_TEST(test_transport_key_from_shared_secret);
   RUN_TEST(test_auth_digest_and_its_encryption_as_packet_one);
+  RUN_TEST(test_gateway_proof);
   RUN_TEST(test_operation_packet_encrypted_with_counter_two);
   RUN_TEST(test_incoming_packet_decrypts_with_its_own_header_as_nonce);
   RUN_TEST(test_a_tampered_packet_is_refused);

@@ -46,7 +46,8 @@ struct Stats {
   bool id_is_address = true;  // the network's short advertisement carries its address as its id
   int16_t auth_bytes = -1;    // the authentication answer's length, -1 until one is read
   int16_t auth_code = -1;     // its first byte, -1 until one is read
-  int16_t auth_role = -1;     // its second byte after 05, read as the key's role; -1 unknown
+  int16_t auth_role = -1;     // its second byte after 05: the access role granted; -1 unknown
+  int8_t auth_proof = -1;     // the gateway's proof of the network key: 1 matched, 0 did not, -1 none
   uint8_t node_bytes;         // the last first read's length, 0 before one; then its fields, never its nonce
   uint8_t node_version;
   uint8_t node_mtu;

@@ -315,9 +315,22 @@ inline Action turn_on(Target target) {
   return a;
 }
 
+// The bits below the first writable control (in list order) belong to the unit: an overheat flag
+// and the like. The official app 3.21.1 sends them as 0 in every SetState.
+inline uint16_t read_only_prefix(const FixtureType &t) {
+  for (uint8_t i = 0; i < t.controls; i++) {
+    if (!t.control[i].readonly) return t.control[i].offset;
+  }
+  return static_cast<uint16_t>(t.state_len * 8);
+}
+
 inline Action set_state(const Unit &u, const FixtureType &t, uint8_t const base[kMaxState]) {
   Action a{OpCode::SetState, {TargetKind::Unit, u.device_id}, {}, t.state_len, true, true};
   memcpy(a.payload, base, kMaxState);
+  const uint16_t prefix = read_only_prefix(t);
+  for (uint16_t at = 0; at < prefix; at += 32) {
+    set_bits(a.payload, t.state_len, at, static_cast<uint8_t>(prefix - at < 32 ? prefix - at : 32), 0);
+  }
   return a;
 }
 
@@ -383,7 +396,15 @@ inline Action plan_group(TargetKind kind, uint8_t group_id, const LightCommand &
 // its own report a moment later, and until then the light should not read as off.
 inline void apply_sent_state(Unit &u, const FixtureType &t, const Action &a) {
   if (!a.state) return;
+  // The read-only bits went out as 0; the unit's own values stay until it reports.
+  uint8_t before[kMaxState];
+  memcpy(before, u.raw, kMaxState);
   memcpy(u.raw, a.payload, kMaxState);
+  const uint16_t prefix = read_only_prefix(t);
+  for (uint16_t at = 0; at < prefix; at += 32) {
+    const uint8_t n = static_cast<uint8_t>(prefix - at < 32 ? prefix - at : 32);
+    set_bits(u.raw, t.state_len, at, n, get_bits(before, t.state_len, at, n));
+  }
   u.reported = true;
   bool any = false;
   for (uint8_t i = 0; i < t.controls; i++) {

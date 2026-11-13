@@ -290,6 +290,17 @@ __attribute__((noinline)) void build_status(JsonDocument &doc, Part part) {
       number_or_null(auth["code"], s.auth_code >= 0, s.auth_code);
       auth["bytes"] = s.auth_bytes;
       number_or_null(auth["role"], s.auth_role >= 0, s.auth_role);
+      const char *access = access_name(s.auth_role);
+      if (access) {
+        auth["access"] = access;
+      } else {
+        auth["access"] = nullptr;
+      }
+      if (s.auth_proof < 0) {
+        auth["gateway_proof"] = nullptr;
+      } else {
+        auth["gateway_proof"] = s.auth_proof ? "matched" : "mismatched";
+      }
     } else {
       link["auth"] = nullptr;
     }

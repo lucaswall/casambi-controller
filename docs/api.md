@@ -50,6 +50,12 @@ of memory is `null` and named in `truncated`, which is present only then.
 
 `link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
 `ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
+`link.auth` is the last authentication answer: its first byte (`code`), length, the access `role`
+granted and its name (`access`: `denied`, `user`, `manager`, `admin`), and `gateway_proof`:
+`matched` or `mismatched` against the network key (`docs/protocol.md`, session step 5), `null`
+when the answer carried none. `device.wifi_down_s` is how long WiFi has been down (`null` while
+up) and `device.wifi_kicks` how often the board has asked it to reconnect; ten minutes down
+restarts the board.
 
 ### Following the log
 

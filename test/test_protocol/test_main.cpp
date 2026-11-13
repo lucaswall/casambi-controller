@@ -90,13 +90,13 @@ void test_device_pubkey_and_our_response() {
              out, n);
 }
 
-void test_key_exchange_ack_and_refusal() {
-  const uint8_t ack[] = {0x03}, refusal[] = {0x03, 0x01}, other[] = {0x05};
+// The official app 3.21.1 takes any type-3 notification as the ack.
+void test_key_exchange_ack() {
+  const uint8_t ack[] = {0x03}, longer[] = {0x03, 0x01}, other[] = {0x05};
   TEST_ASSERT_TRUE(is_key_exchange_ack(ack, 1));
-  TEST_ASSERT_FALSE(is_key_exchange_ack(refusal, 2));
-  TEST_ASSERT_TRUE(is_key_exchange_refusal(refusal, 2));
-  TEST_ASSERT_FALSE(is_key_exchange_refusal(ack, 1));
+  TEST_ASSERT_TRUE(is_key_exchange_ack(longer, 2));
   TEST_ASSERT_FALSE(is_key_exchange_ack(other, 1));
+  TEST_ASSERT_FALSE(is_key_exchange_ack(ack, 0));
 }
 
 void test_auth_packet_layout() {
@@ -107,16 +107,25 @@ void test_auth_packet_layout() {
 }
 
 // Every public decrypted answer is 05 03 and 32 bytes (casambi-bt-hass#33, #41, #53, #94, #146,
-// casambi-bt#9); lian/esp32-casambi reads 05 as accepted and 06 as refused.
+// casambi-bt#9). The official app 3.21.1: byte 1 is the access role, 0 denied; 06 is unit state.
 void test_auth_answers() {
   uint8_t body[kAuthAnswerLen] = {0x05, 0x03};
   int16_t role = 0;
   TEST_ASSERT_EQUAL(AuthAnswer::Accepted, auth_answer(body, kAuthAnswerLen, role));
   TEST_ASSERT_EQUAL_INT16(3, role);
+  TEST_ASSERT_EQUAL_STRING("admin", access_name(role));
   TEST_ASSERT_EQUAL(AuthAnswer::Accepted, auth_answer(body, 1, role));
   TEST_ASSERT_EQUAL_INT16(-1, role);
+  TEST_ASSERT_NULL(access_name(role));
+  body[1] = 0x01;
+  TEST_ASSERT_EQUAL(AuthAnswer::Accepted, auth_answer(body, kAuthAnswerLen, role));
+  TEST_ASSERT_EQUAL_STRING("user", access_name(role));
+  body[1] = 0x00;
+  TEST_ASSERT_EQUAL(AuthAnswer::Refused, auth_answer(body, 2, role));
+  TEST_ASSERT_EQUAL_INT16(0, role);
+  TEST_ASSERT_EQUAL_STRING("denied", access_name(role));
   body[0] = 0x06;
-  TEST_ASSERT_EQUAL(AuthAnswer::Refused, auth_answer(body, kAuthAnswerLen, role));
+  TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, kAuthAnswerLen, role));
   body[0] = 0x07;
   TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, kAuthAnswerLen, role));
   TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, 0, role));
@@ -337,7 +346,7 @@ int main() {
   RUN_TEST(test_first_response_fields);
   RUN_TEST(test_first_response_version_rules);
   RUN_TEST(test_device_pubkey_and_our_response);
-  RUN_TEST(test_key_exchange_ack_and_refusal);
+  RUN_TEST(test_key_exchange_ack);
   RUN_TEST(test_auth_packet_layout);
   RUN_TEST(test_auth_answers);
   RUN_TEST(test_origin_wraps_below_any_unit_id);
