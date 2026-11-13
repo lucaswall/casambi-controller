@@ -671,7 +671,21 @@ __attribute__((noinline)) void build_units(JsonArray units) {
     o["online"] = u.online;
     number_or_null(o["flags"], u.heard, u.flags);
     number_or_null(o["priority"], u.heard, u.priority);
+    const char *by = u.heard ? priority_name(u.priority) : nullptr;
+    if (by) {
+      o["priority_name"] = by;
+    } else {
+      o["priority_name"] = nullptr;
+    }
     number_or_null(o["con"], u.heard && u.con >= 0, u.con);
+    const char *condition = u.heard ? condition_name(u.con) : nullptr;
+    if (condition) {
+      o["condition"] = condition;
+      o["problem"] = condition_problem(u.con);
+    } else {
+      o["condition"] = nullptr;
+      o["problem"] = nullptr;
+    }
     number_or_null(o["sid"], u.heard && u.sid >= 0, u.sid);
     number_or_null(o["extra"], u.heard && (u.flags & 0x10), u.extra);
     char state[2 * kMaxState + 1] = "";

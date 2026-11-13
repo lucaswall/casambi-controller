@@ -186,7 +186,11 @@ on their own (type 6). The board sends none of these.
 After decryption the first byte is the type: 6 unit states, 7 invocation frames, 9 the network's
 configuration. Of type 9 the board logs only the length and first two bytes of the first one per
 session, and shows them on the page: the rest is the network's configuration, never logged or
-served.
+served. The official app 3.21.1 reads type 9 as a sync table (a varint revision, then pairs of
+entry id and `version << 1 | flag` varints, ended by entry 0), and knows three more: 10, the node
+saying it was unpaired (logged as an error), 12, a signature-authentication answer of one byte,
+the access role (logged), and 255, the node's own debug log as UTF-8 text (its first five lines per
+session logged).
 
 Each packet's 4-byte counter must be greater than the last one's, counting from the
 authentication answer; an older one is dropped as a replay, counted as a bad packet, and the
@@ -196,12 +200,26 @@ A unit-state body is a run of records: `id`, `flags`, a byte whose high nibble i
 length minus one and whose low nibble is the priority, then `con` (flag `04`), `sid` (flag `08`)
 and `extra` (flag `10`; `FF` when absent), the state, and `(flags >> 6) & 3` padding bytes. Flag
 `01` is on, `02` online. The three optional bytes' names are the official app's, as the rankjie
-fork's parser reads them; casambi-bt steps over them. Their meaning is inferred: Casambi's cloud
-API gives a unit a condition (0, 128 or 160 is ok) and an active scene id, so `con` is probably the
-condition and `sid` the active scene. In every public record `con` is `80` and `sid` 1, 4 or 26,
-and `extra` mostly equals the first state byte, an Xpress's too: the official app 3.21.1 reads it as
-the unit's last ON level. The board keeps the three per unit and shows them under Raw unit states;
-they alone never count as a change of state, so a scene recall that moves `sid` republishes nothing.
+fork's parser reads them; casambi-bt steps over them. As the official app 3.21.1 reads them:
+
+- `con` is the unit's condition: bits 7–6 the mode (`80` condition, `40` condition-X, `C0` test),
+  bits 5–4 ignored, bits 3–0 the status: 0 ok, 1 overheated, 2 ballast failure, 3 driver failure,
+  4–6 configuration failure, 7 startup state, 9 current limit, 10 short circuit, 11 open circuit.
+  `40` alone is a power failure, `FE` offline, `FF` undefined, `A0` a vendor's ok and `A1`–`AF` a
+  vendor's own errors. A problem is `40`, `A1`–`AF`, or status 1–11 in condition mode other than
+  7 and 8. `/api/units` shows the name (`condition`) and `problem`.
+- `sid` is the active scene, 0 when none; the app marks a scene active when any unit reports it.
+- `extra` is the unit's last ON level, which the app restores when it turns a unit on.
+- The priority nibble says who set the state: 0 undefined, 1 emergency, 2 control system high,
+  3 manual, 4 automation highest, 5 and 6 override (date) timer, 8 presence, 11 date timer,
+  12 timer, 14 automation lowest, 15 startup (`/api/units` `priority_name`). The app does not
+  command a unit held at 1 or 2.
+- The app never reads flag `01`: a unit is on when its level is above 0, the level being the mean
+  of its dimmers (a 2xDIM shows one percentage).
+
+In every public record `con` is `80` and `sid` 1, 4 or 26. The board keeps the three per unit and
+shows them under Raw unit states; they alone never count as a change of state, so a scene recall
+that moves `sid` republishes nothing.
 
 A type-7 body is a stream of invocation frames, laid out as casambi-bt's `parse_invocation_stream`
 reads it (the official app's `C1775b.Q`), and ending when fewer than 9 bytes remain:
@@ -253,8 +271,8 @@ source is restated, never copied; one without a licence gives facts only.
 | **Type-7 frames.** Each frame from a unit is logged once: the same origin, opcode, target and payload within max(5 s, twice the lifetime) is a copy, counted. Frames from clients (origin high byte 0) are counted apart. No events are decoded yet | decodes button events, a copy suppressed within 0.5 s | casambi-bt's `parse_invocation_stream` (the frame layout); the rankjie fork's notes (`origin >> 8` the emitting unit, the opcode names, copies within 3 s or the lifetime); fdebrus/casambi-ha PR #50 (a release arrived twice, 1.35 s apart) | Apache-2.0; Apache-2.0; none, facts only |
 | **32-bit fixture ids.** Fixture and unit type ids are 32-bit | Python integers | Casambi's fixture endpoint: an EnOcean PTM215B/216B is type 200005 (casambi-bt#42), a dimmer when cut to 16 bits. A bug fix: it matches casambi-bt | Casambi's own answer; none, facts only |
 | **Proportional scaling.** A control not 8 bits wide scales to the nearest step: `(v × 255 + max / 2) / max`, and back `(b × max + 127) / 255`, where `max = 2^length − 1`; the identity at 8 bits | shifts by 8 − length, and raises on a control wider than 8 bits | the rankjie fork's `_unit.py`, restated | Apache-2.0 |
-| **Battery.** Provisional: the battery byte reads as a percentage by the official app's curve ("State bytes") | an unimplemented control: its bits kept, not read | rankjie/casambi-bt-hass `diagnostic_sensor.py`, restating the official Android app 3.21 (`mf3.C2`). Not yet checked against an Xpress | none: only the numbers are restated |
-| **Overheat.** A CBU-TED's 2-bit read-only overheat field is read: 0 is normal, anything else a problem | an unimplemented control: its bits kept, not read | Casambi's fixture endpoint, fixture 526 (CBU-TED): `overheat`, offset 0, length 2, read-only. rankjie/casambi-bt-hass names 1 "was overheated" and 2 "overheated", without a source | Casambi's own answer; none, facts only |
+| **Battery.** Provisional: the battery byte reads as a percentage by the official app's curve ("State bytes") | an unimplemented control: its bits kept, not read | the official Android app 3.21.1, decompiled here: the same curve; first restated in rankjie/casambi-bt-hass `diagnostic_sensor.py`. Not yet checked against an Xpress | none: only the numbers are restated |
+| **Overheat.** A CBU-TED's 2-bit read-only overheat field is read: 0 is normal, anything else a problem | an unimplemented control: its bits kept, not read | Casambi's fixture endpoint, fixture 526 (CBU-TED): `overheat`, offset 0, length 2, read-only. The official Android app 3.21.1: 0 normal, 1 was overheated, 2 is overheated, both shown as overheating | Casambi's own answer; none, facts only |
 | **Command confirmation.** Each light command is checked against its target's next report showing the commanded state, within 2 s: latency, misses and no-op commands are counted, and a light row is marked. Nothing is resent | sends and forgets | the Homey implementation's exact-state confirmation (`network.js`), on hardware | Apache-2.0 |
 | **Groups and All lights.** A Casambi group, and every unit, is one `SetLevel` to the group target or to target 0; each online member light not already in the commanded state that does not report it within 2 s then gets its own unit command | offers both targets (`_getTarget`, and `setLevel(None)`: "all units in the network"); casambi-bt-hass's group lights send the group operation alone, and nothing there sends target 0 | casambi-bt 0.4.0b5; casambi-bt-hass `light.py`, behaviour only. No public hardware report of target 0, so the per-unit commands follow by themselves, logged with how many members reached the state | Apache-2.0; none, facts only |
 | **A refused key asks the cloud.** The stored key refused twice in a row asks the cloud for the network, at most once an hour | keeps its cached network until the cache is deleted | casambi-bt#20: refused after a password change until the cache was deleted. Casambi's security whitepaper: cloud tokens are revoked on a password change or role assignment | none, facts only; Casambi documentation |
@@ -291,9 +309,10 @@ From the first run's page and log:
 From Raw unit states:
 
 - **"On at a level" also closes the on/off control** of a fixture with both an on/off control and a
-  dimmer: such a fixture, and its state bytes as the app turns it on at a level.
-- **A problem sensor from `con`**: a value other than `80`, with what the app says of that unit at
-  the time.
+  dimmer: the official app 3.21.1 sets a 1-bit control to level > 0 when the control's cloud
+  `flags` (bits 9–11, the element function) say it is a dimmer. Waits for such a fixture.
+- **A problem sensor from `con`** in Home Assistant: decoded and shown in `/api/units`; waits for
+  the Home Assistant test.
 
 From a switch or the app, with the serial log running:
 

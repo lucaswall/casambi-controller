@@ -180,6 +180,9 @@ uint32_t g_valid_at = 0;  // the last packet that passed its MAC, as received
 // Once per session each.
 bool g_logged_mac = false;
 bool g_logged_config = false;
+// A node's own debug log (packet type 255) can be chatty: a few lines per session.
+constexpr uint8_t kNodeLogLines = 5;
+uint8_t g_node_log_lines = 0;
 bool g_logged_client = false;
 bool g_logged_stream = false;
 Confirmations g_confirm;
@@ -996,6 +999,7 @@ bool handshake(End &end) {
   g_reported = 0;
   g_first_report_ms = -1;
   g_logged_mac = g_logged_config = g_logged_client = g_logged_stream = false;
+  g_node_log_lines = 0;
   {
     std::lock_guard<std::mutex> hold(g_stats_lock);
     g_stats.longest_gap_ms = 0;
@@ -1268,10 +1272,14 @@ void expire_confirmations() {
 void log_frame(const Frame &f) {
   char from[16] = "a client", name[24] = "", handle[16] = "", hex[2 * 63 + 1] = "";
   if (!is_client_frame(f)) snprintf(from, sizeof from, "unit %u", (unsigned)(f.origin >> 8));
-  if (f.opcode >= kButtonEventOp && f.opcode < kButtonEventOp + 8) {
-    snprintf(name, sizeof name, " (ButtonEvent %d)", f.opcode - kButtonEventOp);
-  } else if (f.opcode >= kNotifyInputOp && f.opcode < kNotifyInputOp + 8) {
-    snprintf(name, sizeof name, " (NotifyInput %d)", f.opcode - kNotifyInputOp);
+  // As the official app 3.21.1 tells them: a button event goes to the switch's own unit (target
+  // type 6), byte 0 bit 7 pressed; an input event to target type 18.
+  const uint8_t kind = f.target & 0xFF;
+  if (kind == kButtonTarget && f.opcode >= kButtonEventOp && f.opcode < kButtonEventOp + 8 && f.len >= 1) {
+    snprintf(name, sizeof name, " (button %d %s)", f.opcode - kButtonEventOp,
+             f.payload[0] & 0x80 ? "pressed" : "released");
+  } else if (kind == kInputTarget && f.opcode >= kNotifyInputOp && f.opcode < kNotifyInputOp + 8) {
+    snprintf(name, sizeof name, " (input %d)", f.opcode - kNotifyInputOp);
   }
   if (f.handle >= 0) snprintf(handle, sizeof handle, " handle %d", f.handle);
   for (uint8_t i = 0; i < f.len; i++) snprintf(hex + 2 * i, 3, "%02x", f.payload[i]);
@@ -1399,6 +1407,20 @@ void handle(const Rx &rx) {
   const size_t len = static_cast<size_t>(n - 1);
   if (body[0] == static_cast<uint8_t>(Packet::SwitchEvent)) log_frames(body + 1, len, rx.at);
   if (body[0] == static_cast<uint8_t>(Packet::NetworkConfig)) note_config(body + 1, len);
+  if (body[0] == static_cast<uint8_t>(Packet::Unpaired)) {
+    logerror("mesh", "unit %u says it was unpaired from the network", g_info.unit);
+  }
+  if (body[0] == static_cast<uint8_t>(Packet::SignatureRole) && len >= 1) {
+    logline("mesh", "signature authentication answer: access %s", access_name(body[1]) ? access_name(body[1]) : "unknown");
+  }
+  if (body[0] == static_cast<uint8_t>(Packet::NodeLog) && g_node_log_lines < kNodeLogLines) {
+    g_node_log_lines++;
+    char text[97];
+    const size_t m = len < sizeof text - 1 ? len : sizeof text - 1;
+    for (size_t i = 0; i < m; i++) text[i] = body[1 + i] >= 0x20 && body[1 + i] < 0x7F ? static_cast<char>(body[1 + i]) : '.';
+    text[m] = '\0';
+    logline("mesh", "unit %u's own log: %s%s", g_info.unit, text, len > m ? "..." : "");
+  }
   if (body[0] != static_cast<uint8_t>(Packet::UnitState)) return;
   const uint32_t now = millis();
   if (g_first_report_ms < 0) g_first_report_ms = static_cast<int32_t>(now - g_back_at);

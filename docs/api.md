@@ -37,7 +37,7 @@ them and `src/web.cpp` to the same list of routes.
 | Endpoint | What it gives |
 |----------|---------------|
 | `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` |
-| `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority, battery, overheat, report age |
+| `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
 | `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
 | `GET /api/log` | The log as JSON lines; `?since=N` for newer lines only; `?errors=1` for the fault ring |

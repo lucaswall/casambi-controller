@@ -153,8 +153,9 @@ inline const char *reading_component(ControlType which) {
 }
 
 // A unit's battery or overheat control as a diagnostic on its own device, read from
-// casambi/unit/<id>/state. The overheat field's values past 0 have no public meaning, so the
-// problem is any non-zero one, and the raw value is an attribute beside it. A battery unit reports
+// casambi/unit/<id>/state. The official app 3.21.1 reads overheat 1 as "was overheated" and 2 as
+// "is overheated" and shows both as overheating, so the problem is any non-zero value, and the raw
+// value is an attribute beside it. A battery unit reports
 // itself offline (the Xpress does, casambi-bt-hass#33 and #94), so its battery leaves that flag out.
 inline size_t reading_config(const Unit &u, const FixtureType &t, ControlType which, const Bridge &b, char *out,
                              size_t cap) {

@@ -18,7 +18,16 @@ constexpr uint16_t kManufacturerId = 963;
 constexpr uint8_t kMinProtocol = 10;
 constexpr uint8_t kMaxTestedProtocol = 11;
 
-enum class Packet : uint8_t { UnitState = 6, SwitchEvent = 7, NetworkConfig = 9 };
+// 10, 12 and 255 as the official app 3.21.1 reads them: the node says it was unpaired, a
+// signature-auth answer (one byte, the access role), and the node's own debug log as UTF-8 text.
+enum class Packet : uint8_t {
+  UnitState = 6,
+  SwitchEvent = 7,
+  NetworkConfig = 9,
+  Unpaired = 10,
+  SignatureRole = 12,
+  NodeLog = 255,
+};
 
 enum class OpCode : uint8_t { SetLevel = 1, SetState = 48 };
 
@@ -241,10 +250,10 @@ struct UnitReport {
   uint8_t flags;
   bool online;
   bool on;
-  uint8_t priority;
-  int16_t con;    // -1: absent
-  int16_t sid;    // -1: absent
-  uint8_t extra;  // 0xFF when absent, as the app takes it
+  uint8_t priority;  // who set the state; priority_name()
+  int16_t con;    // -1: absent; the unit's condition, condition_name()
+  int16_t sid;    // -1: absent; the active scene, 0 for none
+  uint8_t extra;  // 0xFF when absent, as the app takes it: the unit's last ON level
   const uint8_t *state;
   uint8_t state_len;
 };
@@ -280,6 +289,62 @@ bool parse_unit_states(const uint8_t *data, size_t len, Emit &&emit) {
     emit(r);
   }
   return true;
+}
+
+// The condition byte as the official app 3.21.1 reads it: bits 7-6 the mode (80 condition, 40
+// condition-X, C0 test), bits 5-4 information it ignores, bits 3-0 the status. 40 alone is a power
+// failure; A0 is a vendor's ok and A1-AF a vendor's own errors.
+inline const char *condition_name(int16_t con) {
+  if (con < 0) return nullptr;
+  if (con == 0x40) return "power failure";
+  if (con == 0xFE) return "offline";
+  if (con == 0xFF) return "undefined";
+  if (con == 0xA0) return "ok";
+  if (con > 0xA0 && con <= 0xAF) return "vendor error";
+  if ((con & 0xC0) != 0x80) return "unknown";
+  switch (con & 0x0F) {
+    case 0: return "ok";
+    case 1: return "overheated";
+    case 2: return "ballast failure";
+    case 3: return "driver failure";
+    case 4:
+    case 5:
+    case 6: return "configuration failure";
+    case 7: return "startup state";
+    case 9: return "current limit";
+    case 10: return "short circuit";
+    case 11: return "open circuit";
+    default: return "unknown";
+  }
+}
+
+// What the app flags as a problem: a power failure, a vendor error, or a condition status 1-11
+// other than the startup state (7) and the unnamed 8.
+inline bool condition_problem(int16_t con) {
+  if (con < 0) return false;
+  if (con == 0x40 || (con > 0xA0 && con <= 0xAF)) return true;
+  const int masked = con & 0xCF;
+  return masked >= 0x81 && masked <= 0x8B && masked != 0x87 && masked != 0x88;
+}
+
+// The priority nibble of a unit-state record: who set the state, as the app names it. The app
+// does not command a unit held at 1 or 2.
+inline const char *priority_name(uint8_t priority) {
+  switch (priority) {
+    case 0: return "undefined";
+    case 1: return "emergency";
+    case 2: return "control system high";
+    case 3: return "manual";
+    case 4: return "automation highest";
+    case 5: return "override date timer";
+    case 6: return "override timer";
+    case 8: return "presence";
+    case 11: return "date timer";
+    case 12: return "timer";
+    case 14: return "automation lowest";
+    case 15: return "startup";
+    default: return nullptr;
+  }
 }
 
 }  // namespace casambi

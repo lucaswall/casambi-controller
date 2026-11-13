@@ -131,6 +131,37 @@ void test_auth_answers() {
   TEST_ASSERT_EQUAL(AuthAnswer::Unexpected, auth_answer(body, 0, role));
 }
 
+// The condition byte and priority as the official app 3.21.1 names them.
+void test_condition_and_priority_names() {
+  TEST_ASSERT_NULL(condition_name(-1));
+  TEST_ASSERT_FALSE(condition_problem(-1));
+  TEST_ASSERT_EQUAL_STRING("ok", condition_name(0x80));
+  TEST_ASSERT_FALSE(condition_problem(0x80));
+  TEST_ASSERT_EQUAL_STRING("ok", condition_name(0xB0));  // info bits 5-4 ignored
+  TEST_ASSERT_EQUAL_STRING("overheated", condition_name(0x81));
+  TEST_ASSERT_TRUE(condition_problem(0x81));
+  TEST_ASSERT_TRUE(condition_problem(0x91));
+  TEST_ASSERT_EQUAL_STRING("configuration failure", condition_name(0x85));
+  TEST_ASSERT_EQUAL_STRING("startup state", condition_name(0x87));
+  TEST_ASSERT_FALSE(condition_problem(0x87));
+  TEST_ASSERT_FALSE(condition_problem(0x88));
+  TEST_ASSERT_EQUAL_STRING("open circuit", condition_name(0x8B));
+  TEST_ASSERT_TRUE(condition_problem(0x8B));
+  TEST_ASSERT_FALSE(condition_problem(0x8C));
+  TEST_ASSERT_EQUAL_STRING("power failure", condition_name(0x40));
+  TEST_ASSERT_TRUE(condition_problem(0x40));
+  TEST_ASSERT_EQUAL_STRING("ok", condition_name(0xA0));
+  TEST_ASSERT_FALSE(condition_problem(0xA0));
+  TEST_ASSERT_EQUAL_STRING("vendor error", condition_name(0xA3));
+  TEST_ASSERT_TRUE(condition_problem(0xA3));
+  TEST_ASSERT_EQUAL_STRING("offline", condition_name(0xFE));
+  TEST_ASSERT_FALSE(condition_problem(0xFE));
+  TEST_ASSERT_FALSE(condition_problem(0xC1));  // test mode
+  TEST_ASSERT_EQUAL_STRING("manual", priority_name(3));
+  TEST_ASSERT_EQUAL_STRING("startup", priority_name(15));
+  TEST_ASSERT_NULL(priority_name(7));
+}
+
 // The app reads origin >> 8 as the emitting unit, so the high byte stays 0.
 void test_origin_wraps_below_any_unit_id() {
   uint8_t o = 1;
@@ -349,6 +380,7 @@ int main() {
   RUN_TEST(test_key_exchange_ack);
   RUN_TEST(test_auth_packet_layout);
   RUN_TEST(test_auth_answers);
+  RUN_TEST(test_condition_and_priority_names);
   RUN_TEST(test_origin_wraps_below_any_unit_id);
   RUN_TEST(test_operations_match_the_library);
   RUN_TEST(test_group_and_all_targets_match_the_library);

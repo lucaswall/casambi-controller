@@ -15,6 +15,10 @@ constexpr size_t kFrameHeaderLen = 9;
 // The app's names for the opcodes inputs send, eight of each (rankjie fork's network-events.md).
 constexpr uint8_t kButtonEventOp = 29;
 constexpr uint8_t kNotifyInputOp = 64;
+// Target types the official app 3.21.1 requires of them: a button event goes to the switch's unit
+// (6), an input event to 18.
+constexpr uint8_t kButtonTarget = 6;
+constexpr uint8_t kInputTarget = 18;
 
 struct Frame {
   uint16_t flags;

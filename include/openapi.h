@@ -110,7 +110,7 @@ static const char OPENAPI_JSON[] PROGMEM = R"JSON({
   },
   "/api/units": {
    "get": {
-    "summary": "Every unit, light or not: raw state bytes, flags, priority, battery, overheat, report age, control layout",
+    "summary": "Every unit, light or not: raw state bytes, flags, priority and its name, condition (con, its name, problem), active scene (sid), battery, overheat, report age, control layout",
     "responses": {
      "200": {
       "description": "Units",
