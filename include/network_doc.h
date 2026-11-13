@@ -25,6 +25,14 @@ namespace casambi {
 
 // Applied to the cloud's answer as it streams in: the full network JSON is ~45 KB, most of it
 // per-unit settings and layout this firmware never reads.
+// The stored document's format: raised whenever network_filter or fixture_filter keeps more. A
+// document stored by an older firmware lacks those keys and answers UPTODATE at its revision, so
+// the board fetches the whole network once instead (src/main.cpp).
+// 2: scenes' hidden and siteSceneID, fixtures' readOnlyLength.
+constexpr uint8_t kDocFormat = 2;
+
+inline bool doc_current(JsonVariantConst doc) { return (doc["format"] | 0) >= kDocFormat; }
+
 inline void network_filter(JsonDocument &f) {
   f.clear();
   JsonObject n = f["network"].to<JsonObject>();

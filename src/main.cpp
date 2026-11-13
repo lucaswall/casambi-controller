@@ -121,9 +121,14 @@ static bool use_network(const JsonDocument &doc) {
   return true;
 }
 
+// True when the stored document predates what this firmware reads from the cloud.
+static bool stale_doc = false;
+
 static bool load_stored() {
   JsonDocument doc;
-  return store::load(doc) && use_network(doc);
+  if (!store::load(doc) || !use_network(doc)) return false;
+  stale_doc = !doc_current(doc.as<JsonVariantConst>());
+  return true;
 }
 
 // A cloud check that needs the heap Bluetooth would hold: this boot checks first. Bounded, so a
@@ -204,7 +209,8 @@ static void check_cloud() {
   if (awake) net::modem_sleep(false);
   JsonDocument doc;
   char why[160] = "";
-  const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded ? network.revision : 0,
+  // Revision 0 asks for the whole network: a stale document would otherwise stay UPTODATE.
+  const cloud::Result r = cloud::fetch(CASAMBI_ADDRESS, CASAMBI_PASSWORD, network_loaded && !stale_doc ? network.revision : 0,
                                        network_loaded ? network.id : "", doc, why, sizeof why);
   if (awake) net::modem_sleep(true);
   // The fetch is the deepest the loop task's 8 KB stack goes, and TLS needs one large block.
@@ -221,6 +227,7 @@ static void check_cloud() {
     release_mesh("the stored network is up to date");
     return;
   }
+  doc["format"] = kDocFormat;
   const bool stored = store::save(doc);
   if (network_loaded) {
     if (!stored) {
@@ -228,6 +235,10 @@ static void check_cloud() {
       return;
     }
     retract_gone(doc);
+    if (stale_doc && (doc["network"]["revision"] | 0u) == network.revision) {
+      logline("cloud", "stored the whole network again in this firmware's format; rebooting to load it");
+      reboot_cleanly("the stored network was refreshed for this firmware");
+    }
     logline("cloud", "the network changed; rebooting to load it");
     reboot_cleanly("the network changed in the cloud");
   }
@@ -347,6 +358,11 @@ void setup() {
   store::begin();
   network_loaded = load_stored();
   if (!network_loaded) logline("boot", "no stored network: fetching it from the cloud once WiFi is up");
+  if (network_loaded && stale_doc) {
+    logline("boot", "the stored network predates this firmware's format %u: fetching the whole network once",
+            (unsigned)kDocFormat);
+    cloud_asked = true;
+  }
   if (network_loaded && restart::fetch_first()) {
     hold_mesh = true;
     cloud_asked = true;

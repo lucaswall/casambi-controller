@@ -92,7 +92,8 @@ pass `boot=`: without it, a reboot that logged more lines than your `since` goes
 | `truncated` | Present only when a section ran out of memory: its name; that section is `null` |
 
 **`restart_cause`** names a restart the firmware did on purpose: `asked for over the web API`,
-`the network changed in the cloud`, `a cloud check needs the memory Bluetooth holds`, `an OTA
+`the network changed in the cloud`, `the stored network was refreshed for this firmware`, `a cloud check
+needs the memory Bluetooth holds`, `an OTA
 update`, `an OTA upload failed`, `the main loop stalled`, `the mesh task stalled` or `WiFi stayed down for
 10 minutes`. It is `null` after a power-on, a brownout, a crash, a
 hardware watchdog or the reset button; `reset` says which of those it was. `boots` counts boots

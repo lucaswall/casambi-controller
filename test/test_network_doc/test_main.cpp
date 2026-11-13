@@ -307,6 +307,17 @@ void test_the_stored_form_round_trips() {
   TEST_ASSERT_LESS_THAN(1500, text.size());
 }
 
+void test_a_document_without_the_current_format_is_stale() {
+  JsonDocument doc;
+  stored(doc);
+  TEST_ASSERT_FALSE(doc_current(doc.as<JsonVariantConst>()));
+  doc["format"] = kDocFormat - 1;
+  TEST_ASSERT_FALSE(doc_current(doc.as<JsonVariantConst>()));
+  doc["format"] = kDocFormat;
+  TEST_ASSERT_TRUE(doc_current(doc.as<JsonVariantConst>()));
+  TEST_ASSERT_NULL(load_network(doc.as<JsonVariantConst>(), net));  // the mark does not disturb loading
+}
+
 void test_a_deep_branch_the_filter_drops_still_counts() {
   JsonDocument filter, doc;
   network_filter(filter);
@@ -375,6 +386,7 @@ int main() {
   RUN_TEST(test_no_grid_means_no_groups);
   RUN_TEST(test_refusals);
   RUN_TEST(test_the_stored_form_round_trips);
+  RUN_TEST(test_a_document_without_the_current_format_is_stale);
   RUN_TEST(test_fixture_usable_checks_one_definition);
   RUN_TEST(test_a_deep_branch_the_filter_drops_still_counts);
   RUN_TEST(test_long_names_are_cut_between_characters);
