@@ -945,6 +945,7 @@ __attribute__((noinline)) void build_device(JsonObject dev) {
   dev["p256_self_test"] = facts.p256_ok;
   dev["address_ok"] = facts.address_ok;
   dev["network_loaded"] = facts.network_loaded;
+  dev["network_current"] = facts.network_current;
   dev["image_kept"] = facts.image_kept;
 
   JsonObject clock = dev["clock"].to<JsonObject>();

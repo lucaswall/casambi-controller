@@ -310,7 +310,7 @@ static void reboot_if_asked() {
   reboot_cleanly("asked for over the web API");
 }
 
-static web::BootFacts boot_facts() { return {p256_ok, image_kept, network_loaded, address_ok}; }
+static web::BootFacts boot_facts() { return {p256_ok, image_kept, network_loaded, address_ok, !stale_doc}; }
 
 static void led() {
   const uint32_t now = millis();

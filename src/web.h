@@ -14,6 +14,7 @@ struct BootFacts {
   bool image_kept;      // this image is marked good: no rollback from here
   bool network_loaded;
   bool address_ok;      // CASAMBI_ADDRESS parsed
+  bool network_current; // the stored network is in this firmware's format (network_doc.h kDocFormat)
 };
 
 struct Hooks {
