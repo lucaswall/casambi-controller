@@ -21,8 +21,6 @@ bool ota_ready();
 // Down for 10 minutes outside a radio_off() test restarts the board.
 uint32_t down_ms();
 uint32_t kicks();
-// How long the link has been up, 0 while down (or before net::loop() has seen it come up).
-uint32_t up_ms();
 // For tests only: the Wi-Fi radio stopped (esp_wifi_stop) and started again, reconnecting. From any
 // task; the board is unreachable in between. False: the IDF call failed.
 bool radio_off();

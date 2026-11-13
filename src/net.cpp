@@ -36,7 +36,7 @@ std::atomic<uint32_t> g_down_since{0};  // millis() when the link was lost, or b
 std::atomic<bool> g_stopped{false};     // radio_off(): down on purpose, for a test
 uint32_t g_last_kick = 0;
 uint32_t g_kicks = 0;
-uint32_t g_up_since = 0;  // millis() when the link last came up
+bool g_sntp_started = false;
 
 void watch_down() {
   if (g_stopped) return;
@@ -53,6 +53,18 @@ void watch_down() {
              static_cast<unsigned>(g_kicks));
     WiFi.reconnect();
   }
+}
+
+// Arduino-ESP32 3.3's NetworkManager::hostByName clears lwIP's DNS cache without the TCPIP core
+// lock on its first call after the board gets an address. A lookup still pending then (SNTP's) has
+// its callback run on the calling task, and lwIP asserts in udp_new_ip_type ("Required to lock
+// TCPIP core functionality"): two fetch-first boots panicked so on the board. So the first lookup
+// runs before SNTP exists, with nothing pending, and SNTP starts after it and keeps re-syncing.
+void start_sntp() {
+  IPAddress ignored;
+  WiFi.hostByName(kNtpPrimary, ignored);
+  configTime(0, 0, kNtpPrimary, kNtpSecondary);
+  g_sntp_started = true;
 }
 
 void arm_ota() {
@@ -94,7 +106,6 @@ void begin(const char *hostname, const char *ssid, const char *password, const c
   WiFi.setSleep(true);
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
-  configTime(0, 0, kNtpPrimary, kNtpSecondary);  // SNTP starts with the link and keeps re-syncing
   logline("wifi", "connecting as %s", hostname);
 }
 
@@ -103,7 +114,7 @@ void loop() {
   if (up != g_was_up) {
     g_was_up = up;
     if (up) {
-      g_up_since = millis();
+      if (!g_sntp_started) start_sntp();
       snprintf(g_ip, sizeof g_ip, "%s", WiFi.localIP().toString().c_str());
       logline("wifi", "up, ip %s, rssi %d dBm, channel %d, BSSID %s", g_ip, static_cast<int>(WiFi.RSSI()),
               static_cast<int>(WiFi.channel()), WiFi.BSSIDstr().c_str());
@@ -140,7 +151,6 @@ uint32_t down_ms() { return connected() ? 0 : millis() - g_down_since; }
 
 uint32_t kicks() { return g_kicks; }
 
-uint32_t up_ms() { return connected() && g_was_up ? millis() - g_up_since : 0; }
 
 bool radio_off() {
   g_stopped = true;
