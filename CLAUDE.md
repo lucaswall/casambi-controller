@@ -9,10 +9,10 @@ implemented, `docs/home-assistant.md` for the MQTT interface, `docs/hardware.md`
 
 ---
 
-## RULE 0 — WRITE EVERYTHING AS IF THE REPOSITORY WERE PUBLIC
+## RULE 0 — THIS REPOSITORY IS PUBLIC
 
-It is private. Write every file and commit message as if it were already public — a value pushed
-once cannot be recalled. This rule outranks convenience.
+Everything here is world-readable, including the full commit history, and a value pushed once
+cannot be recalled. This rule outranks convenience.
 
 **Never commit, in any file or commit message:**
 
